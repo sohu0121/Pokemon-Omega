@@ -1094,6 +1094,10 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
         return 0, ["복사할 벤치의 N의 포켓몬 없음"], False
 
     # --- Signature H/I/J Attacks ---
+    if en_name == "Itchy Pollen" or "can't play any item cards from their hand" in low:
+        game.item_lock_until_turn[1 - pid] = game.turn_number + 1
+        notes.append("상대 다음 차례 아이템 사용 불가!")
+
     if en_name == "Phantom Dive":
         # 200 Active + 60 damage counters on opponent's Bench!
         if opp.bench:

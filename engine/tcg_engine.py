@@ -313,6 +313,7 @@ class TCGGame:
         self.stadium_played: bool = False
         self.retreated: bool = False
         self.last_ditch_used_turn: int = -1
+        self.item_lock_until_turn: Dict[int, int] = {0: -1, 1: -1}
         self.pluspower_bonus: int = 0
         self.ex_damage_boost: int = 0
         self.type_damage_boost: Dict[str, int] = {}
@@ -1030,6 +1031,9 @@ class TCGGame:
                 return self._handle_main_action(pid, {"type": "attach_tool", "hand_uid": uid, "target": action.get("target", "active")})
             if cdef["subtype"] == "stadium":
                 return self._handle_main_action(pid, {"type": "play_stadium", "hand_uid": uid})
+            if cdef["subtype"] == "item":
+                if self.item_lock_until_turn.get(pid, -1) >= self.turn_number:
+                    return False, "상대의 기술 효과로 이번 차례에는 패에서 아이템 카드를 사용할 수 없습니다!"
             if cdef["subtype"] == "supporter":
                 if self.turn_number == 1 and not can_play_supporter_first_turn(cdef):
                     return False, "선공 플레이어의 첫 번째 차례에는 이 서포터를 사용할 수 없습니다 (시유 등은 예외)."
@@ -2253,6 +2257,7 @@ class TCGGame:
                 "pluspower_bonus": self.pluspower_bonus,
                 "ex_damage_boost": self.ex_damage_boost,
                 "briar_active": self.briar_active,
+                "item_locked": self.item_lock_until_turn.get(viewer_pid, -1) >= self.turn_number,
             },
             "pending_prompt": top_prompt,
             "waiting_for_opponent_prompt": waiting_for_opponent_prompt,
