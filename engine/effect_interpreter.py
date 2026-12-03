@@ -347,9 +347,9 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         if not opp.active:
             return False, "상대 배틀 포켓몬이 없습니다."
         game._consume_trainer_card(pid, card_inst, cdef)
-        if not opp.active.is_immune_to_status(game):
-            opp.active.apply_status("burned")
-            opp.active.apply_status("confused")
+        b_ok = opp.active.try_apply_status(game, 1 - pid, "burned")
+        c_ok = opp.active.try_apply_status(game, 1 - pid, "confused")
+        if b_ok or c_ok:
             game._log(f"🔴 {p.name} 님이 [데인저러스광선] 사용! 상대 [{opp.active.card_def['name']}]을(를) 화상과 혼란으로 만들었습니다!", "trainer")
         else:
             game._log(f"🔴 {p.name} 님이 [데인저러스광선]을 사용했지만 상대 포켓몬은 특수 상태 면역입니다.", "trainer")
@@ -465,8 +465,8 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
             p.deck = [c for c in p.deck if c["uid"] != ec["uid"]]
             sl.attached_energies.append(ec)
             attached += 1
-            if tk == "active" and not sl.is_immune_to_status(game):
-                sl.apply_status("poisoned")
+            if tk == "active":
+                sl.try_apply_status(game, pid, "poisoned")
         game.rng.shuffle(p.deck)
         game._log(f"🥷 {p.name} 님이 [안주의 비술]로 악 포켓몬 {attached}마리에게 기본 악 에너지를 붙였습니다!", "trainer")
         return True, f"안주의 비술 ({attached}장 가속)"
