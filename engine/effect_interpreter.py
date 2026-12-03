@@ -88,42 +88,22 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         return True, "브라이어 적용!"
 
     if en_name == "Crispin":
-        basics_in_deck = [
-            c for c in p.deck
-            if CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]]["subtype"] == "basic"
-        ]
-        if not basics_in_deck:
+        opts = game._dedup_card_options(
+            p.deck,
+            lambda cd: cd["category"] == "energy" and cd.get("subtype") == "basic",
+        )
+        if not opts:
             return False, "덱에 기본 에너지가 없습니다."
         game._consume_trainer_card(pid, card_inst, cdef)
-        # Pick up to 2 different types of Basic Energy: 1 to hand, 1 attached to own Pokemon
-        by_type: Dict[str, dict] = {}
-        for c in basics_in_deck:
-            et = CARDS[c["card_id"]]["energy_type"]
-            if et not in by_type:
-                by_type[et] = c
-        chosen = list(by_type.values())[:2]
-        # First goes to prompt for attachment if >=2, or hand if 1
-        c1 = chosen[0]
-        p.deck = [c for c in p.deck if c["uid"] != c1["uid"]]
-        p.hand.append(c1)
-        msg_extra = f"[{CARDS[c1['card_id']]['name']}] 패 획득"
-        if len(chosen) >= 2 and (p.active or p.bench):
-            c2 = chosen[1]
-            p.deck = [c for c in p.deck if c["uid"] != c2["uid"]]
-            game.rng.shuffle(p.deck)
-            game.pending_prompts.append({
-                "pid": pid,
-                "type": "choose_own_pokemon",
-                "effect": "attach_specific_card",
-                "card_inst": c2,
-                "title": f"🍳 하솔: [{CARDS[c2['card_id']]['name']}]을(를) 붙일 내 포켓몬을 선택하세요",
-                "targets": game._list_own_targets(pid, damaged_only=False),
-            })
-            game._log(f"🍳 {p.name} 님이 [하솔]로 기본 에너지 2종을 찾았습니다 ({msg_extra}).", "trainer")
-            return True, "에너지 부착 대상 선택"
-        game.rng.shuffle(p.deck)
-        game._log(f"🍳 {p.name} 님이 [하솔]로 {msg_extra}!", "trainer")
-        return True, "하솔 완료"
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_card",
+            "effect": "crispin_pick_1",
+            "title": "🍳 하솔 (1/2): 패로 가져올 기본 에너지 1장을 선택하세요",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "하솔: 패로 가져올 기본 에너지 선택"
 
     if en_name == "Ciphermaniac's Codebreaking":
         if len(p.deck) < 2:
@@ -1059,7 +1039,8 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
 
     if en_name == "Bellowing Thunder":
         # Discard Basic Energy from among your Pokémon: 70x!
-        own_all = [p.active] + list(p.bench)
+        # (AI fallback: prefer discarding from Bench Pokémon first to preserve Active Raging Bolt's energies!)
+        own_all = list(p.bench) + ([p.active] if p.active else [])
         avail_basic = []
         for sl in own_all:
             if not sl:

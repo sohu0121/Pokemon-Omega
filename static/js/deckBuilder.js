@@ -5,7 +5,7 @@ import { sfx } from "./sound.js";
 
 const STORAGE_CUSTOM_DECKS = "ptcg_hij_custom_decks_v2";
 const STORAGE_ACTIVE_DECK_ID = "ptcg_hij_active_deck_v2";
-const PAGE_SIZE = 48;
+const BATCH_SIZE = 60;
 
 const TYPE_TO_BASIC_ENERGY = {
   Grass: "energy-grass",
@@ -33,15 +33,16 @@ export class DeckManager {
     this.workingName = "";
     this.workingCards = [];
 
-    // Filter & Pagination state
+    // Filter & Infinite-Scroll state
     this.filterReg = "all";
     this.filterCat = "all";
     this.filterType = "all";
     this.filterStage = "all";
     this.dedupPrints = true;
     this.searchQuery = "";
-    this.currentPage = 1;
+    this.renderedCount = 0;
     this.filteredList = [];
+    this._draggingPayload = null;
 
     this._loadDeckIntoEditor(this.editingDeckId);
     this._bindEvents();
@@ -167,7 +168,7 @@ export class DeckManager {
     sfx.click();
     this.workingCards.push(cid);
     this.renderEditorSidebar();
-    this.renderCatalogPage();
+    this._updateRenderedCardCounts();
   }
 
   removeCard(cid) {
@@ -176,7 +177,7 @@ export class DeckManager {
     sfx.click();
     this.workingCards.splice(idx, 1);
     this.renderEditorSidebar();
-    this.renderCatalogPage();
+    this._updateRenderedCardCounts();
   }
 
   autoFillRecommendedEnergy() {
@@ -227,7 +228,7 @@ export class DeckManager {
 
     sfx.energy();
     this.renderEditorSidebar();
-    this.renderCatalogPage();
+    this._updateRenderedCardCounts();
     this.showToast(`공격 코스트 기반 추천 기본 에너지 ${remaining}장을 자동으로 채웠습니다!`, "success");
   }
 
@@ -273,19 +274,16 @@ export class DeckManager {
   _bindEvents() {
     document.getElementById("catalog-search").addEventListener("input", (e) => {
       this.searchQuery = e.target.value.trim().toLowerCase();
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
     document.getElementById("catalog-reg-filter").addEventListener("change", (e) => {
       this.filterReg = e.target.value;
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
     document.getElementById("chk-dedup-prints").addEventListener("change", (e) => {
       this.dedupPrints = e.target.checked;
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
@@ -295,7 +293,6 @@ export class DeckManager {
       document.querySelectorAll("#catalog-cat-tabs .chip").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       this.filterCat = btn.dataset.cat;
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
@@ -305,53 +302,172 @@ export class DeckManager {
       document.querySelectorAll("#catalog-type-chips .type-chip").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       this.filterType = btn.dataset.type;
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
     document.getElementById("catalog-stage-filter").addEventListener("change", (e) => {
       this.filterStage = e.target.value;
-      this.currentPage = 1;
       this.recomputeAndRenderCatalog();
     });
 
-    document.getElementById("btn-prev-page").addEventListener("click", () => {
-      if (this.currentPage > 1) {
-        this.currentPage--;
-        this.renderCatalogPage();
+    const catalogGrid = document.getElementById("catalog-grid");
+    const deckSidebar = document.querySelector(".deck-sidebar");
+    const deckListEl = document.getElementById("builder-card-list");
+
+    // Infinite scroll on mouse wheel / scroll
+    catalogGrid.addEventListener("scroll", () => {
+      if (this.renderedCount < this.filteredList.length) {
+        if (catalogGrid.scrollTop + catalogGrid.clientHeight >= catalogGrid.scrollHeight - 420) {
+          this._appendNextBatch();
+        }
       }
     });
 
-    document.getElementById("btn-next-page").addEventListener("click", () => {
-      const maxPage = Math.max(1, Math.ceil(this.filteredList.length / PAGE_SIZE));
-      if (this.currentPage < maxPage) {
-        this.currentPage++;
-        this.renderCatalogPage();
-      }
-    });
-
-    document.getElementById("catalog-grid").addEventListener("click", (e) => {
-      const inspectEl = e.target.closest("[data-inspect-card]");
-      if (inspectEl) {
-        openCardDetailModal(this.cards[inspectEl.dataset.inspectCard]);
+    // Catalog: Left-click = Card Detail, +/- buttons = Add/Remove
+    catalogGrid.addEventListener("click", (e) => {
+      const addBtn = e.target.closest("[data-add-card]");
+      if (addBtn) {
+        this.addCard(addBtn.dataset.addCard);
         return;
       }
-      const addBtn = e.target.closest("[data-add-card]");
-      if (addBtn) this.addCard(addBtn.dataset.addCard);
       const remBtn = e.target.closest("[data-rem-card]");
-      if (remBtn) this.removeCard(remBtn.dataset.remCard);
-    });
-
-    document.getElementById("builder-card-list").addEventListener("click", (e) => {
-      const inspectEl = e.target.closest("[data-inspect-card]");
-      if (inspectEl) {
-        openCardDetailModal(this.cards[inspectEl.dataset.inspectCard]);
+      if (remBtn) {
+        this.removeCard(remBtn.dataset.remCard);
         return;
       }
+      const tile = e.target.closest("[data-card-id]");
+      if (tile) {
+        openCardDetailModal(this.cards[tile.dataset.cardId]);
+      }
+    });
+
+    // Catalog: Right-click = Add 1 copy to Deck!
+    catalogGrid.addEventListener("contextmenu", (e) => {
+      const tile = e.target.closest("[data-card-id]");
+      if (!tile) return;
+      e.preventDefault();
+      this.addCard(tile.dataset.cardId);
+    });
+
+    // Catalog: Drag Start -> Drop onto Deck Sidebar to Add!
+    catalogGrid.addEventListener("dragstart", (e) => {
+      const tile = e.target.closest("[data-card-id]");
+      if (!tile) return;
+      const cid = tile.dataset.cardId;
+      this._draggingPayload = { src: "catalog", cid };
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData("text/plain", JSON.stringify(this._draggingPayload));
+      deckSidebar?.classList.add("deck-drop-ready");
+    });
+
+    catalogGrid.addEventListener("dragend", () => {
+      this._draggingPayload = null;
+      deckSidebar?.classList.remove("deck-drop-ready", "deck-drop-over");
+      catalogGrid.classList.remove("catalog-drop-ready", "catalog-drop-over");
+    });
+
+    // Deck List: Left-click = Card Detail, +/- buttons = Add/Remove
+    deckListEl.addEventListener("click", (e) => {
       const addBtn = e.target.closest("[data-add-card]");
-      if (addBtn) this.addCard(addBtn.dataset.addCard);
+      if (addBtn) {
+        this.addCard(addBtn.dataset.addCard);
+        return;
+      }
       const remBtn = e.target.closest("[data-rem-card]");
-      if (remBtn) this.removeCard(remBtn.dataset.remCard);
+      if (remBtn) {
+        this.removeCard(remBtn.dataset.remCard);
+        return;
+      }
+      const inspectEl = e.target.closest("[data-inspect-card], [data-deck-cid]");
+      if (inspectEl) {
+        const cid = inspectEl.dataset.inspectCard || inspectEl.dataset.deckCid;
+        openCardDetailModal(this.cards[cid]);
+      }
+    });
+
+    // Deck List: Right-click = Remove 1 copy from Deck!
+    deckListEl.addEventListener("contextmenu", (e) => {
+      const row = e.target.closest("[data-deck-cid]");
+      if (!row) return;
+      e.preventDefault();
+      this.removeCard(row.dataset.deckCid);
+    });
+
+    // Deck List: Drag Start -> Drop onto Catalog to Remove!
+    deckListEl.addEventListener("dragstart", (e) => {
+      const row = e.target.closest("[data-deck-cid]");
+      if (!row) return;
+      const cid = row.dataset.deckCid;
+      this._draggingPayload = { src: "deck", cid };
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", JSON.stringify(this._draggingPayload));
+      catalogGrid.classList.add("catalog-drop-ready");
+    });
+
+    deckListEl.addEventListener("dragend", () => {
+      this._draggingPayload = null;
+      deckSidebar?.classList.remove("deck-drop-ready", "deck-drop-over");
+      catalogGrid.classList.remove("catalog-drop-ready", "catalog-drop-over");
+    });
+
+    // Drop target: Deck Sidebar (accepts catalog cards to add)
+    if (deckSidebar) {
+      deckSidebar.addEventListener("dragover", (e) => {
+        if (this._draggingPayload?.src === "catalog") {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          deckSidebar.classList.add("deck-drop-over");
+        }
+      });
+      deckSidebar.addEventListener("dragleave", (e) => {
+        if (!deckSidebar.contains(e.relatedTarget)) {
+          deckSidebar.classList.remove("deck-drop-over");
+        }
+      });
+      deckSidebar.addEventListener("drop", (e) => {
+        deckSidebar.classList.remove("deck-drop-ready", "deck-drop-over");
+        let payload = this._draggingPayload;
+        if (!payload) {
+          try {
+            payload = JSON.parse(e.dataTransfer.getData("text/plain"));
+          } catch {
+            return;
+          }
+        }
+        if (payload?.src === "catalog" && payload.cid) {
+          e.preventDefault();
+          this.addCard(payload.cid);
+        }
+      });
+    }
+
+    // Drop target: Catalog Grid (accepts deck rows to remove)
+    catalogGrid.addEventListener("dragover", (e) => {
+      if (this._draggingPayload?.src === "deck") {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        catalogGrid.classList.add("catalog-drop-over");
+      }
+    });
+    catalogGrid.addEventListener("dragleave", (e) => {
+      if (!catalogGrid.contains(e.relatedTarget)) {
+        catalogGrid.classList.remove("catalog-drop-over");
+      }
+    });
+    catalogGrid.addEventListener("drop", (e) => {
+      catalogGrid.classList.remove("catalog-drop-ready", "catalog-drop-over");
+      let payload = this._draggingPayload;
+      if (!payload) {
+        try {
+          payload = JSON.parse(e.dataTransfer.getData("text/plain"));
+        } catch {
+          return;
+        }
+      }
+      if (payload?.src === "deck" && payload.cid) {
+        e.preventDefault();
+        this.removeCard(payload.cid);
+      }
     });
 
     document.getElementById("builder-deck-select").addEventListener("change", (e) => {
@@ -525,40 +641,72 @@ export class DeckManager {
     this.renderCatalogPage();
   }
 
-  renderCatalogPage() {
+  _renderCatalogTileHTML(card) {
+    const countExact = this._countByCardId(card.id);
+    const countName = this._countByEnName(card.en_name);
+    const maxLabel = card.unlimited_copies ? "∞" : card.is_ace_spec ? "1(ACE)" : "4";
+    const footer = `
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span class="tile-deck-count" data-tile-count="${escapeHtml(card.id)}" style="font-size:0.69rem;color:var(--text-muted);">덱: <strong style="color:#fff;">${countExact}</strong>${
+      countName !== countExact ? `(${countName})` : ""
+    }/${maxLabel}</span>
+        <div class="deck-list-stepper">
+          <button class="step-btn" data-rem-card="${escapeHtml(card.id)}">−</button>
+          <button class="step-btn" data-add-card="${escapeHtml(card.id)}">+</button>
+        </div>
+      </div>
+    `;
+    const html = renderScanCardTileHTML(card, footer);
+    return html.replace(
+      '<div class="scan-card-tile ',
+      '<div draggable="true" title="좌클릭: 정보 · 우클릭/드래그: 덱에 추가" class="scan-card-tile '
+    );
+  }
+
+  _appendNextBatch() {
     const grid = document.getElementById("catalog-grid");
     const total = this.filteredList.length;
-    const maxPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
-    if (this.currentPage > maxPage) this.currentPage = maxPage;
+    if (this.renderedCount >= total) return;
 
-    const start = (this.currentPage - 1) * PAGE_SIZE;
-    const slice = this.filteredList.slice(start, start + PAGE_SIZE);
+    const nextEnd = Math.min(total, this.renderedCount + BATCH_SIZE);
+    const slice = this.filteredList.slice(this.renderedCount, nextEnd);
+    const html = slice.map((card) => this._renderCatalogTileHTML(card)).join("");
+    grid.insertAdjacentHTML("beforeend", html);
+    this.renderedCount = nextEnd;
 
-    document.getElementById("catalog-result-info").textContent = `조건 일치 ${total.toLocaleString()}장 (전체 3,227장 DB)`;
-    document.getElementById("catalog-page-label").textContent = `${this.currentPage} / ${maxPage}`;
-    document.getElementById("btn-prev-page").disabled = this.currentPage <= 1;
-    document.getElementById("btn-next-page").disabled = this.currentPage >= maxPage;
+    document.getElementById("catalog-result-info").textContent = `조건 일치 ${total.toLocaleString()}장 · 표시 중 ${this.renderedCount.toLocaleString()}장 (전체 ${this.allCardsArray.length.toLocaleString()}장 DB)`;
+  }
 
-    grid.innerHTML = slice
-      .map((card) => {
-        const countExact = this._countByCardId(card.id);
-        const countName = this._countByEnName(card.en_name);
-        const maxLabel = card.unlimited_copies ? "∞" : card.is_ace_spec ? "1(ACE)" : "4";
-        const footer = `
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span style="font-size:0.69rem;color:var(--text-muted);">덱: <strong style="color:#fff;">${countExact}</strong>${
-          countName !== countExact ? `(${countName})` : ""
-        }/${maxLabel}</span>
-            <div class="deck-list-stepper">
-              <button class="step-btn" data-rem-card="${escapeHtml(card.id)}">−</button>
-              <button class="step-btn" data-add-card="${escapeHtml(card.id)}">+</button>
-            </div>
-          </div>
-        `;
-        return renderScanCardTileHTML(card, footer);
-      })
-      .join("");
-    grid.scrollTop = 0;
+  _updateRenderedCardCounts() {
+    const grid = document.getElementById("catalog-grid");
+    if (!grid) return;
+    grid.querySelectorAll("[data-tile-count]").forEach((el) => {
+      const cid = el.dataset.tileCount;
+      const card = this.cards[cid];
+      if (!card) return;
+      const countExact = this._countByCardId(cid);
+      const countName = this._countByEnName(card.en_name);
+      const maxLabel = card.unlimited_copies ? "∞" : card.is_ace_spec ? "1(ACE)" : "4";
+      el.innerHTML = `덱: <strong style="color:#fff;">${countExact}</strong>${
+        countName !== countExact ? `(${countName})` : ""
+      }/${maxLabel}`;
+    });
+  }
+
+  renderCatalogPage(preserveScroll = false) {
+    const grid = document.getElementById("catalog-grid");
+    const prevScroll = preserveScroll ? grid.scrollTop : 0;
+    const prevCount = preserveScroll ? Math.max(BATCH_SIZE, this.renderedCount) : BATCH_SIZE;
+
+    const total = this.filteredList.length;
+    const targetEnd = Math.min(total, prevCount);
+    const slice = this.filteredList.slice(0, targetEnd);
+
+    grid.innerHTML = slice.map((card) => this._renderCatalogTileHTML(card)).join("");
+    this.renderedCount = targetEnd;
+
+    document.getElementById("catalog-result-info").textContent = `조건 일치 ${total.toLocaleString()}장 · 표시 중 ${this.renderedCount.toLocaleString()}장 (전체 ${this.allCardsArray.length.toLocaleString()}장 DB)`;
+    grid.scrollTop = prevScroll;
   }
 
   renderEditorSidebar() {
@@ -623,8 +771,8 @@ export class DeckManager {
             : "🎒";
         const aceMark = c.is_ace_spec ? `<span style="color:#f472b6;font-weight:900;font-size:0.66rem;">[ACE]</span>` : "";
         html += `
-          <div class="deck-list-row">
-            <div class="deck-list-row-left" data-inspect-card="${escapeHtml(cid)}" title="원본 카드 상세 보기">
+          <div class="deck-list-row" draggable="true" data-deck-cid="${escapeHtml(cid)}" title="좌클릭: 정보 · 우클릭/바깥으로 드래그: 덱에서 제거">
+            <div class="deck-list-row-left" data-inspect-card="${escapeHtml(cid)}">
               <span>${icon}</span>
               <span>${escapeHtml(c.name)} ${aceMark}</span>
             </div>

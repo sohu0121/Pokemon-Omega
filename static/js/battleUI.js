@@ -34,6 +34,8 @@ export class BattleUI {
     this.targeting = null; // { mode: "retreat"|"attach_energy"|"attach_tool"|"evolve", hand_uid, card_id, validTargets: Set }
     this.discardSelection = new Set();
     this.prizeSelection = new Set();
+    this.fieldEnergySelection = new Set();
+    this._turnSplashTimer = null;
 
     // Pointer-based Drag & Drop state
     this.drag = null; // { handUid, cardId, card, startX, startY, active, ghostEl, dropMode, validSlots: Set, sourceEl }
@@ -999,6 +1001,17 @@ export class BattleUI {
       document.getElementById("targeting-banner").classList.add("hidden");
     }
 
+    if (state.phase === "main") {
+      const turnChanged =
+        !prevState ||
+        prevState.phase !== "main" ||
+        prevState.turn_number !== state.turn_number ||
+        prevState.active_player !== state.active_player;
+      if (turnChanged) {
+        this._showTurnSplash(state.active_player === state.viewer_pid, state.turn_number);
+      }
+    }
+
     // 1. HUDs & Side Physical 6-Card Real-Back Prize Zones
     document.getElementById("opp-name").textContent = state.opponent.name;
     document.getElementById("opp-conn-badge").textContent = state.opponent.is_ai
@@ -1314,6 +1327,7 @@ export class BattleUI {
       this._lastPromptSig = "";
       this.discardSelection.clear();
       this.prizeSelection.clear();
+      this.fieldEnergySelection.clear();
       return;
     }
 
@@ -1323,6 +1337,9 @@ export class BattleUI {
       title: prompt.title,
       d: Array.from(this.discardSelection),
       p: Array.from(this.prizeSelection),
+      fe: Array.from(this.fieldEnergySelection),
+      opts: (prompt.options || []).map((o) => `${o.card_id}:${o.count || 1}`),
+      oth: (prompt.deck_other_cards || []).length,
       lang: getCardImageUrl(this.cards[prompt.options?.[0]?.card_id || prompt.targets?.[0]?.card_id], false),
     });
     if (sig === this._lastPromptSig && !modal.classList.contains("hidden")) return;
@@ -1473,15 +1490,41 @@ export class BattleUI {
         this.sendAction({ type: "prompt_response", uid: item.dataset.promptUid });
       };
     }
-    // 6. Choose Card from Deck or Discard
+    // 6. Choose Card from Deck or Discard (with Prize-Check view for full-deck searches!)
     else if (prompt.type === "choose_card" || prompt.type === "choose_discard_card") {
-      subEl.textContent = "원하는 카드 1장을 클릭하세요.";
-      gridEl.innerHTML = (prompt.options || [])
+      const hasDeckOther = Array.isArray(prompt.deck_other_cards);
+      subEl.textContent = hasDeckOther
+        ? `조건에 맞는 카드 1장을 클릭해 선택하세요. 아래에서 남은 덱 전체(${prompt.deck_total ?? ""}장)도 프라이즈 체크용으로 확인할 수 있습니다.`
+        : "원하는 카드 1장을 클릭하세요.";
+
+      const selectableHTML = (prompt.options || [])
         .map((o) => {
           const c = this.cards[o.card_id];
-          return `<div style="cursor:pointer;" data-prompt-cid="${escapeHtml(o.card_id)}">${renderScanCardTileHTML(c, "", false, true)}</div>`;
+          const cntBadge =
+            o.count && o.count >= 1 && hasDeckOther
+              ? `<div class="deck-count-pill">×${o.count}</div>`
+              : "";
+          return `<div style="cursor:pointer;" data-prompt-cid="${escapeHtml(o.card_id)}">${renderScanCardTileHTML(c, cntBadge, false, true)}</div>`;
         })
         .join("");
+
+      let otherHTML = "";
+      if (hasDeckOther && prompt.deck_other_cards.length > 0) {
+        otherHTML = `
+          <div class="deck-search-divider">
+            🔍 덱의 나머지 카드 (프라이즈 체크용 · 선택 불가)
+          </div>
+          ${prompt.deck_other_cards
+            .map((o) => {
+              const c = this.cards[o.card_id];
+              const cntBadge = `<div class="deck-count-pill muted">×${o.count || 1}</div>`;
+              return `<div class="deck-preview-disabled" title="조건에 맞지 않아 선택할 수 없습니다 (프라이즈 체크용)">${renderScanCardTileHTML(c, cntBadge, false, true)}</div>`;
+            })
+            .join("")}
+        `;
+      }
+
+      gridEl.innerHTML = selectableHTML + otherHTML;
       gridEl.onclick = (e) => {
         const item = e.target.closest("[data-prompt-cid]");
         if (!item) return;
@@ -1494,6 +1537,74 @@ export class BattleUI {
           this.sendAction({ type: "prompt_response", card_id: "skip" });
         };
       }
+    }
+    // 6-B. Choose Field Basic Energies to Discard (Raging Bolt ex - Bellowing Thunder)
+    else if (prompt.type === "choose_field_energies") {
+      const dmgPer = prompt.damage_per_energy || 70;
+      const selCount = this.fieldEnergySelection.size;
+      subEl.textContent = `내 필드의 포켓몬에 붙은 기본 에너지를 원하는 만큼 클릭해 트래쉬하세요 — 현재 ${selCount}장 선택 (예상 기본 데미지: ${dmgPer} × ${selCount} = ${
+        dmgPer * selCount
+      })`;
+
+      const groupsHTML = (prompt.sources || [])
+        .map((src) => {
+          const pkmCard = this.cards[src.pokemon_card_id];
+          const roleLabel = src.is_active ? "⚔️ 배틀필드" : "🪑 벤치";
+          const chips = (src.energies || [])
+            .map((en) => {
+              const sel = this.fieldEnergySelection.has(en.uid);
+              const icon = TYPE_ICONS[en.energy_type] || "⚡";
+              return `
+                <button type="button"
+                        class="field-energy-chip ${sel ? "selected" : ""}"
+                        data-field-energy-uid="${escapeHtml(en.uid)}">
+                  <span class="fe-icon">${icon}</span>
+                  <span class="fe-name">${escapeHtml(en.name)}</span>
+                  <span class="fe-check">${sel ? "✅" : "○"}</span>
+                </button>
+              `;
+            })
+            .join("");
+
+          return `
+            <div class="field-energy-group">
+              <div class="field-energy-group-head">
+                <span class="fe-role-badge ${src.is_active ? "active" : ""}">${roleLabel}</span>
+                <strong>${escapeHtml(pkmCard?.name || src.pokemon_name)}</strong>
+                <span class="fe-count">기본 에너지 ${src.energies.length}장</span>
+              </div>
+              <div class="field-energy-chips">${chips}</div>
+            </div>
+          `;
+        })
+        .join("");
+
+      gridEl.innerHTML = `<div class="field-energy-groups">${groupsHTML}</div>`;
+      gridEl.onclick = (e) => {
+        const btn = e.target.closest("[data-field-energy-uid]");
+        if (!btn) return;
+        const uid = btn.dataset.fieldEnergyUid;
+        if (this.fieldEnergySelection.has(uid)) this.fieldEnergySelection.delete(uid);
+        else this.fieldEnergySelection.add(uid);
+        sfx.click();
+        this._renderPromptModal(prompt);
+      };
+
+      footerEl.innerHTML = `
+        <button class="btn btn-outline btn-sm" id="btn-fe-clear" ${selCount === 0 ? "disabled" : ""}>선택 초기화</button>
+        <button class="btn btn-gold" id="btn-fe-confirm">⚡ 선택한 ${selCount}장 트래쉬 후 공격 (${dmgPer * selCount} 데미지)</button>
+      `;
+      document.getElementById("btn-fe-clear").onclick = () => {
+        this.fieldEnergySelection.clear();
+        sfx.click();
+        this._renderPromptModal(prompt);
+      };
+      document.getElementById("btn-fe-confirm").onclick = () => {
+        const uids = Array.from(this.fieldEnergySelection);
+        this.fieldEnergySelection.clear();
+        sfx.cardPlay();
+        this.sendAction({ type: "prompt_response", energy_uids: uids });
+      };
     }
     // 7. Discard N Hand Cards (Ultra Ball / Secret Box / Zoroark Trade)
     else if (prompt.type === "discard_hand_cards") {
@@ -1534,6 +1645,32 @@ export class BattleUI {
     }
 
     modal.classList.remove("hidden");
+  }
+
+  _showTurnSplash(isMyTurn, turnNumber) {
+    const overlay = document.getElementById("turn-splash-overlay");
+    const textEl = document.getElementById("turn-splash-text");
+    const subEl = document.getElementById("turn-splash-sub");
+    if (!overlay || !textEl || !subEl) return;
+
+    if (this._turnSplashTimer) {
+      clearTimeout(this._turnSplashTimer);
+      this._turnSplashTimer = null;
+    }
+
+    textEl.textContent = isMyTurn ? "내 턴" : "상대 턴";
+    subEl.textContent = `TURN ${turnNumber} · ${isMyTurn ? "YOUR TURN" : "OPPONENT'S TURN"}`;
+
+    overlay.classList.remove("hidden", "my-turn", "opp-turn", "animate");
+    overlay.classList.add(isMyTurn ? "my-turn" : "opp-turn");
+    void overlay.offsetWidth;
+    overlay.classList.add("animate");
+
+    this._turnSplashTimer = setTimeout(() => {
+      overlay.classList.add("hidden");
+      overlay.classList.remove("animate");
+      this._turnSplashTimer = null;
+    }, 1750);
   }
 
   _playLastEventEffect(ev, state) {

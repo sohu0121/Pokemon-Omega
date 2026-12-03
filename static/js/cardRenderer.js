@@ -152,6 +152,46 @@ export function canPayAttackCostClient(slot, atk, state, catalogCards) {
   return rem.length >= colorlessReq;
 }
 
+// Global Korean-first image fallback handler:
+// pokemoncard.co.kr hosts some cards as .png/.jpg instead of .webp — try those BEFORE falling back to English!
+if (typeof window !== "undefined" && !window.__ptcgImgErr) {
+  window.__ptcgImgErr = function (img) {
+    const src = img.getAttribute("src") || "";
+    const step = img.dataset.fb || "0";
+    if (src.includes("wmimages/")) {
+      if (step === "0" && /\.webp(\?|$)/i.test(src)) {
+        img.dataset.fb = "ko_png";
+        img.src = src.replace(/\.webp(\?|$)/i, ".png$1");
+        return;
+      }
+      if ((step === "0" || step === "ko_png") && /\.png(\?|$)/i.test(src)) {
+        img.dataset.fb = "ko_jpg";
+        img.src = src.replace(/\.png(\?|$)/i, ".jpg$1");
+        return;
+      }
+      if (step === "ko_jpg" && /\.jpg(\?|$)/i.test(src)) {
+        img.dataset.fb = "ko_jpeg";
+        img.src = src.replace(/\.jpg(\?|$)/i, ".jpeg$1");
+        return;
+      }
+    }
+    const altSrc = img.dataset.altSrc || "";
+    const fb = img.dataset.fbSrc || "";
+    if (step !== "alt" && step !== "fb" && altSrc && src !== altSrc) {
+      img.dataset.fb = "alt";
+      img.src = altSrc;
+      return;
+    }
+    if (step !== "fb" && fb && src !== fb) {
+      img.dataset.fb = "fb";
+      img.style.objectFit = "contain";
+      img.src = fb;
+      return;
+    }
+    img.style.display = "none";
+  };
+}
+
 export function renderCardImageTag(card, extraClass = "", eager = false) {
   const src = getCardImageUrl(card, false);
   const altSrc = _cardLang === "ko" ? card.image_en || card.image || "" : card.image_ko || "";
@@ -166,10 +206,9 @@ export function renderCardImageTag(card, extraClass = "", eager = false) {
   if (!src) {
     return `<span style="font-size:2.2rem;">${icon}</span>`;
   }
-  const onErr = `if(this.dataset.fb==='0'&&'${escapeHtml(altSrc)}' && this.src!=='${escapeHtml(altSrc)}'){this.dataset.fb='1';this.src='${escapeHtml(altSrc)}';}else if(this.dataset.fb!=='2'&&'${escapeHtml(fb)}'){this.dataset.fb='2';this.style.objectFit='contain';this.src='${escapeHtml(fb)}';}else{this.style.display='none';}`;
   const loadAttr = eager ? `loading="eager" decoding="sync"` : `loading="lazy"`;
 
-  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(card.name)}" class="${extraClass}" data-fb="0" ${loadAttr} draggable="false" onerror="${onErr}" />`;
+  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(card.name)}" class="${extraClass}" data-fb="0" data-alt-src="${escapeHtml(altSrc)}" data-fb-src="${escapeHtml(fb)}" ${loadAttr} draggable="false" onerror="window.__ptcgImgErr(this)" />`;
 }
 
 export function renderScanCardTileHTML(card, extraFooterHTML = "", compactHand = false, eager = false) {
@@ -283,10 +322,13 @@ export function openCardDetailModal(card) {
     `;
   }
 
+  const hiResAlt = _cardLang === "ko" ? card.image_en_large || card.image_large || card.image_en || "" : card.image_ko_large || card.image_ko || "";
+  const hiResFb = card.fallback_image || "";
+
   box.innerHTML = `
     <div style="display:grid;grid-template-columns:250px 1fr;gap:20px;align-items:start;">
       <div style="border-radius:12px;overflow:hidden;background:#090e1a;border:1px solid var(--border-subtle);">
-        <img src="${escapeHtml(hiResSrc)}" alt="${escapeHtml(card.name)}" style="width:100%;display:block;" />
+        <img src="${escapeHtml(hiResSrc)}" alt="${escapeHtml(card.name)}" data-fb="0" data-alt-src="${escapeHtml(hiResAlt)}" data-fb-src="${escapeHtml(hiResFb)}" onerror="window.__ptcgImgErr(this)" style="width:100%;display:block;" />
       </div>
       <div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px;">${metaPills}</div>

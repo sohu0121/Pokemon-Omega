@@ -19,6 +19,8 @@ class PokemonTCGApp {
     this.queueInterval = null;
     this.queueStartAt = 0;
     this.currentWaitingCode = null;
+    this.serverVersion = null;
+    this.pendingReloadAfterBattle = false;
   }
 
   async init() {
@@ -135,7 +137,7 @@ class PokemonTCGApp {
         setCardLang(lang);
         sfx.click();
         this._syncSettingsModalUI();
-        this.deckManager?.renderCatalogPage();
+        this.deckManager?.renderCatalogPage(true);
         if (this.battleUI?.state) {
           this.battleUI.render(this.battleUI.state, true);
         }
@@ -361,7 +363,33 @@ class PokemonTCGApp {
   _leaveBattleToLobby() {
     this.sendWS({ type: "leave_game" });
     this.inBattle = false;
+    if (this.pendingReloadAfterBattle) {
+      this.pendingReloadAfterBattle = false;
+      this.showToast("🔄 최신 업데이트를 적용합니다...", "info");
+      setTimeout(() => window.location.reload(), 400);
+      return;
+    }
     this.switchScreen("lobby");
+  }
+
+  _handleVersionChange(newVersion) {
+    if (!newVersion) return;
+    if (!this.serverVersion) {
+      this.serverVersion = newVersion;
+      return;
+    }
+    if (this.serverVersion === newVersion) return;
+    this.serverVersion = newVersion;
+
+    if (this.inBattle) {
+      if (!this.pendingReloadAfterBattle) {
+        this.pendingReloadAfterBattle = true;
+        this.showToast("🔄 새 업데이트가 적용되었습니다. 현재 대전 종료 후 자동으로 반영됩니다!", "info");
+      }
+    } else {
+      this.showToast("🔄 새 업데이트가 적용되어 최신 버전으로 자동 새로고침합니다...", "success");
+      setTimeout(() => window.location.reload(), 1200);
+    }
   }
 
   // =========================================================================
@@ -425,6 +453,11 @@ class PokemonTCGApp {
       case "welcome":
         if (msg.token) sessionStorage.setItem(SESSION_TOKEN_KEY, msg.token);
         this._updateStats(msg);
+        if (msg.version) this._handleVersionChange(msg.version);
+        break;
+
+      case "version_update":
+        if (msg.version) this._handleVersionChange(msg.version);
         break;
 
       case "lobby_stats":
@@ -487,6 +520,12 @@ class PokemonTCGApp {
       case "left_game":
         this.inBattle = false;
         this._updateStats(msg);
+        if (this.pendingReloadAfterBattle) {
+          this.pendingReloadAfterBattle = false;
+          this.showToast("🔄 최신 업데이트를 적용합니다...", "info");
+          setTimeout(() => window.location.reload(), 400);
+          return;
+        }
         this.switchScreen("lobby");
         break;
     }

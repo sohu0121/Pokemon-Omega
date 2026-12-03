@@ -200,11 +200,7 @@
 
         <div class="catalog-pagination">
           <span id="catalog-result-info" class="page-info">검색 결과 0장</span>
-          <div class="page-btns">
-            <button class="btn btn-xs btn-outline" id="btn-prev-page">◀ 이전</button>
-            <span id="catalog-page-label" class="page-info">1 / 1</span>
-            <button class="btn btn-xs btn-outline" id="btn-next-page">다음 ▶</button>
-          </div>
+          <span id="catalog-page-label" class="page-info">좌클릭: 카드 정보 · 우클릭/드래그: 덱 추가·제거 · 휠 스크롤로 전체 탐색</span>
         </div>
       </section>
 
@@ -445,6 +441,14 @@
     <div class="modal-box card-detail-modal">
       <button class="modal-close" id="btn-close-card-modal">✕</button>
       <div id="card-detail-content"></div>
+    </div>
+  </div>
+
+  <!-- Large Center Turn Change Overlay -->
+  <div id="turn-splash-overlay" class="turn-splash-overlay hidden" aria-live="polite">
+    <div class="turn-splash-card">
+      <div id="turn-splash-sub" class="turn-splash-sub">TURN 1</div>
+      <div id="turn-splash-text" class="turn-splash-text">내 턴</div>
     </div>
   </div>
 

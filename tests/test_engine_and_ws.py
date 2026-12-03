@@ -137,19 +137,14 @@ class TestHIJStandardArena(unittest.TestCase):
         self.assertEqual(len(p.bench), 5)
         self.assertFalse(game.can_pay_attack(ap, p.active, crown_opal))
 
-        # 3. Test Mega Evolution ex 3-Prize Rule & Individual Prize Selection!
+        # 3. Test Mega Evolution ex 3-Prize Rule & Sequential Prize Order (#1 -> #2 -> #3)!
         opp = game.players[1 - ap]
         opp.active = PokemonSlot({"uid": "m-char", "card_id": "me2pt5-22"}, entered_turn=0)  # Mega Charizard Y ex (360 HP, 3 Prizes)
         opp.bench = [PokemonSlot({"uid": "opp-b1", "card_id": "me2pt5-20"}, entered_turn=0)]
         opp.active.damage = 360
         game._check_and_process_kos()
-        self.assertTrue(game.pending_prompts)
-        prize_prompt = game.pending_prompts[0]
-        self.assertEqual(prize_prompt["type"], "choose_prizes")
-        self.assertEqual(prize_prompt["count"], 3)
-        ok, _ = game.handle_action(ap, {"type": "prompt_response", "slot_indices": [0, 2, 5]})
-        self.assertTrue(ok)
         self.assertEqual(game.remaining_prizes_count(ap), 3)
+        self.assertEqual([c is None for c in p.prizes], [True, True, True, False, False, False])
 
         # Immediately promotes new Active for opponent after mid-turn KO!
         self.assertTrue(game.pending_prompts)
@@ -227,6 +222,123 @@ class TestHIJStandardArena(unittest.TestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
         asyncio.run(scenario())
+
+    def test_crispin_raging_bolt_prizes_and_deck_search_preview(self):
+        # Use Raging Bolt ex preset deck (contains Crispin sv7-133, Raging Bolt ex sv5-123, Teal Mask Ogerpon ex, basic energies)
+        rb_deck = PRESET_DECKS[2]["cards"]
+        game = TCGGame("BUGFIX", "Human", rb_deck, "Opp", PRESET_DECKS[0]["cards"], p1_is_ai=False, rng_seed=7)
+        # Skip choose_order & setup directly into Turn 2 main phase
+        game.phase = "main"
+        game.pending_prompts = []
+        game.active_player = 0
+        game.turn_number = 2
+        p0 = game.players[0]
+        p1 = game.players[1]
+
+        from engine.tcg_engine import PokemonSlot
+        uid_seq = [0]
+        def mk(cid):
+            uid_seq[0] += 1
+            return {"uid": f"t-{uid_seq[0]}", "card_id": cid}
+
+        p0.active = PokemonSlot(mk("sv5-123"), entered_turn=1)   # 날뛰는우레 ex
+        p0.bench = [PokemonSlot(mk("sv6-25"), entered_turn=1)]   # 벽록의 가면 오거폰 ex
+        p0.prizes = [mk("energy-grass") for _ in range(6)]
+        p1.active = PokemonSlot(mk("me2pt5-158"), entered_turn=1)  # Low HP Basic
+        p1.bench = [PokemonSlot(mk("me2pt5-158"), entered_turn=1)]
+        p1.prizes = [mk("energy-fire") for _ in range(6)]
+
+        # Ensure deck has multiple basic energy types + non-energy cards
+        p0.deck = [
+            mk("energy-grass"),
+            mk("energy-grass"),
+            mk("energy-lightning"),
+            mk("energy-fighting"),
+            mk("sv5-123"),
+            mk("sv7-133"),
+        ]
+
+        # 1. Crispin: player chooses 1st energy (to hand), 2nd different-type energy, and target Pokemon!
+        crispin_card = mk("sv7-133")
+        p0.hand.append(crispin_card)
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": crispin_card["uid"]})
+        self.assertTrue(ok, msg)
+        st1 = game.get_state_for_player(0)
+        pr1 = st1["pending_prompt"]
+        self.assertEqual(pr1["type"], "choose_card")
+        self.assertEqual(pr1["effect"], "crispin_pick_1")
+        # Prize-check: deck_other_cards must include the non-energy cards in deck!
+        self.assertEqual(pr1["deck_total"], len(p0.deck))
+        opt_total = sum(o["count"] for o in pr1["options"])
+        other_total = sum(o["count"] for o in pr1["deck_other_cards"])
+        self.assertEqual(opt_total + other_total, len(p0.deck))
+        self.assertTrue(any(o["card_id"] == "sv5-123" for o in pr1["deck_other_cards"]))
+
+        # Pick Grass Energy to hand
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "energy-grass"})
+        self.assertTrue(ok, msg)
+        self.assertTrue(any(c["card_id"] == "energy-grass" for c in p0.hand))
+        pr2 = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr2["effect"], "crispin_pick_2")
+        # Grass must NOT be offered as 2nd type
+        self.assertFalse(any(o["card_id"] == "energy-grass" for o in pr2["options"]))
+
+        # Pick Lightning Energy to attach -> should ask WHICH Pokemon!
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "energy-lightning"})
+        self.assertTrue(ok, msg)
+        pr3 = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr3["type"], "choose_own_pokemon")
+        self.assertEqual(pr3["effect"], "attach_specific_card")
+
+        # Attach to Bench Ogerpon (NOT automatically to Active!)
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "target": "bench:0"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(p0.active.attached_energies), 0)
+        self.assertEqual(len(p0.bench[0].attached_energies), 1)
+        self.assertEqual(p0.bench[0].attached_energies[0]["card_id"], "energy-lightning")
+
+        # 2. Raging Bolt ex - Bellowing Thunder: choose specific field energies (only discard Bench, keep Active!)
+        rb_e1 = mk("energy-lightning")
+        rb_e2 = mk("energy-fighting")
+        bench_e1 = p0.bench[0].attached_energies[0]
+        bench_e2 = mk("energy-grass")
+        p0.active.attached_energies = [rb_e1, rb_e2]
+        p0.bench[0].attached_energies.append(bench_e2)
+
+        # Find Bellowing Thunder attack index
+        bt_idx = next(
+            i for i, a in enumerate(p0.active.get_usable_attacks(game))
+            if a.get("en_name") == "Bellowing Thunder"
+        )
+        ok, msg = game.handle_action(0, {"type": "attack", "attack_index": bt_idx})
+        self.assertTrue(ok, msg)
+        pr_bt = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr_bt["type"], "choose_field_energies")
+        # Raging Bolt energies must NOT have been auto-discarded yet
+        self.assertEqual(len(p0.active.attached_energies), 2)
+
+        # Discard ONLY the 2 bench energies -> 140 damage KO, Active keeps its 2 energies!
+        prize0_uid = p0.prizes[0]["uid"]
+        ok, msg = game.handle_action(0, {
+            "type": "prompt_response",
+            "energy_uids": [bench_e1["uid"], bench_e2["uid"]],
+        })
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(p0.active.attached_energies), 2)
+        self.assertEqual(len(p0.bench[0].attached_energies), 0)
+
+        # 3. Prize must be taken strictly sequentially from slot #1 (index 0) with NO choose_prizes prompt!
+        self.assertIsNone(p0.prizes[0])
+        self.assertIsNotNone(p0.prizes[1])
+        self.assertTrue(any(c["uid"] == prize0_uid for c in p0.hand))
+        self.assertFalse(any(pr.get("type") == "choose_prizes" for pr in game.pending_prompts))
+
+    def test_hot_reload_preserves_active_rooms_and_bumps_version(self):
+        old_ver = server.APP_VERSION
+        res = asyncio.run(server.perform_hot_reload(pull_git=False))
+        self.assertTrue(res["ok"])
+        self.assertNotEqual(res["version"], old_ver)
+        self.assertEqual(server.HUB.lobby_stats()["version"], res["version"])
 
 
 if __name__ == "__main__":

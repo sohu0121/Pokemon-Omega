@@ -9,18 +9,24 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import importlib
 import json
 import mimetypes
 import os
 import random
 import string
 import struct
+import subprocess
 import time
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Set
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+import engine.ai_player as _ai_player_mod
+import engine.cards as _cards_mod
+import engine.effect_interpreter as _effect_mod
+import engine.tcg_engine as _tcg_engine_mod
 from engine.ai_player import choose_ai_action
 from engine.cards import CARDS, PRESET_DECKS, validate_deck
 from engine.tcg_engine import TCGGame
@@ -28,6 +34,23 @@ from engine.tcg_engine import TCGGame
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+
+_RELOAD_SEQ = 0
+
+
+def _compute_app_version() -> str:
+    try:
+        rev = subprocess.check_output(
+            ["git", "-C", str(BASE_DIR), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode("utf-8").strip()
+    except Exception:
+        rev = str(int(time.time()))
+    return f"{rev}-r{_RELOAD_SEQ}"
+
+
+APP_VERSION = _compute_app_version()
 
 
 class WSConnection:
@@ -175,7 +198,14 @@ class GameHub:
             "online_count": len(self.clients),
             "queue_count": len(self.queue),
             "active_games": active_games,
+            "version": APP_VERSION,
         }
+
+    async def broadcast_version_update(self, version: str) -> None:
+        msg = {"type": "version_update", "version": version}
+        for c in list(self.clients):
+            if not c.closed:
+                await c.send_json(msg)
 
     async def broadcast_lobby_stats(self) -> None:
         msg = {"type": "lobby_stats", **self.lobby_stats()}
@@ -524,6 +554,58 @@ _CATALOG_RAW_BYTES = json.dumps({"cards": CARDS, "preset_decks": PRESET_DECKS}, 
 _CATALOG_GZIP_BYTES = gzip.compress(_CATALOG_RAW_BYTES, compresslevel=6)
 
 
+async def perform_hot_reload(pull_git: bool = True) -> dict:
+    """
+    Zero-downtime live update:
+    - Existing active GameRooms keep running on their original TCGGame instances without interruption.
+    - New rooms, catalog requests, and static assets immediately use the newly loaded code.
+    - Connected clients receive `version_update`: lobby users refresh immediately,
+      while players currently in a battle auto-refresh right after their match ends.
+    """
+    global CARDS, PRESET_DECKS, validate_deck, TCGGame, choose_ai_action
+    global _CATALOG_RAW_BYTES, _CATALOG_GZIP_BYTES, APP_VERSION, _RELOAD_SEQ
+
+    git_output = "skipped"
+    if pull_git and (BASE_DIR / ".git").exists():
+        proc = await asyncio.create_subprocess_exec(
+            "git", "-C", str(BASE_DIR), "pull", "--ff-only", "origin", "main",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out_bytes, _ = await proc.communicate()
+        git_output = out_bytes.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            return {"ok": False, "error": "git pull failed", "git_output": git_output}
+
+    # Reload engine modules in dependency order (existing room.game objects remain untouched!)
+    importlib.reload(_cards_mod)
+    importlib.reload(_effect_mod)
+    importlib.reload(_tcg_engine_mod)
+    importlib.reload(_ai_player_mod)
+
+    CARDS = _cards_mod.CARDS
+    PRESET_DECKS = _cards_mod.PRESET_DECKS
+    validate_deck = _cards_mod.validate_deck
+    TCGGame = _tcg_engine_mod.TCGGame
+    choose_ai_action = _ai_player_mod.choose_ai_action
+
+    _CATALOG_RAW_BYTES = json.dumps({"cards": CARDS, "preset_decks": PRESET_DECKS}, ensure_ascii=False).encode("utf-8")
+    _CATALOG_GZIP_BYTES = gzip.compress(_CATALOG_RAW_BYTES, compresslevel=6)
+
+    _RELOAD_SEQ += 1
+    APP_VERSION = _compute_app_version()
+    await HUB.broadcast_version_update(APP_VERSION)
+
+    stats = HUB.lobby_stats()
+    return {
+        "ok": True,
+        "version": APP_VERSION,
+        "active_games_preserved": stats["active_games"],
+        "online_clients": stats["online_count"],
+        "git_output": git_output,
+    }
+
+
 def get_mime_type(file_path: Path) -> str:
     ext = file_path.suffix.lower()
     custom = {
@@ -651,6 +733,45 @@ async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.Stream
     if method == "GET" and path == "/api/status":
         payload = json.dumps(HUB.lobby_stats(), ensure_ascii=False).encode("utf-8")
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", payload)
+        return
+
+    if method == "POST" and path == "/api/admin/hot-reload":
+        expected_token = os.environ.get("ADMIN_RELOAD_TOKEN", "").strip()
+        qs = parse_qs(parsed.query)
+        provided_token = (
+            headers.get("authorization", "").removeprefix("Bearer ").strip()
+            or (qs.get("token", [""])[0]).strip()
+        )
+        peer = writer.get_extra_info("peername")
+        is_local = isinstance(peer, tuple) and peer[0] in ("127.0.0.1", "::1")
+
+        if expected_token:
+            if provided_token != expected_token:
+                await send_http_response(
+                    writer,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    json.dumps({"ok": False, "error": "Invalid reload token"}).encode("utf-8"),
+                )
+                return
+        elif not is_local:
+            await send_http_response(
+                writer,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                json.dumps({"ok": False, "error": "Set ADMIN_RELOAD_TOKEN env var for remote hot-reload"}).encode("utf-8"),
+            )
+            return
+
+        pull_git = qs.get("pull", ["1"])[0] != "0"
+        result = await perform_hot_reload(pull_git=pull_git)
+        status_code = "200 OK" if result.get("ok") else "500 Internal Server Error"
+        await send_http_response(
+            writer,
+            status_code,
+            "application/json; charset=utf-8",
+            json.dumps(result, ensure_ascii=False).encode("utf-8"),
+        )
         return
 
     # Serve Static Files

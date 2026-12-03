@@ -741,16 +741,28 @@ class TCGGame:
         return res
 
     def _dedup_card_options(self, card_list: List[dict], filter_fn=None) -> List[dict]:
-        seen = set()
-        opts = []
+        counts: Dict[str, int] = {}
+        first_inst: Dict[str, dict] = {}
+        order: List[str] = []
         for c in card_list:
             cdef = CARDS[c["card_id"]]
             if filter_fn and not filter_fn(cdef):
                 continue
-            if c["card_id"] not in seen:
-                seen.add(c["card_id"])
-                opts.append({"uid": c["uid"], "card_id": c["card_id"], "name": cdef["name"]})
-        return opts
+            cid = c["card_id"]
+            if cid not in counts:
+                counts[cid] = 0
+                first_inst[cid] = c
+                order.append(cid)
+            counts[cid] += 1
+        return [
+            {
+                "uid": first_inst[cid]["uid"],
+                "card_id": cid,
+                "name": CARDS[cid]["name"],
+                "count": counts[cid],
+            }
+            for cid in order
+        ]
 
     def queue_opp_bench_switch_prompt(self, pid: int, title: str, then_switch_self: bool = False) -> None:
         opp = self.players[1 - pid]
@@ -1197,8 +1209,67 @@ class TCGGame:
 
         pre_energies = list(attacker.attached_energies)
 
+        # Interactive field-energy discard prompt for human players using Bellowing Thunder (극뢰격)
+        if atk.get("en_name") == "Bellowing Thunder" and not p.is_ai:
+            sources = []
+            slot_entries = [("active", p.active, True)] + [
+                (f"bench:{i}", b, False) for i, b in enumerate(p.bench)
+            ]
+            total_basic = 0
+            for tkey, sl, is_act in slot_entries:
+                if not sl:
+                    continue
+                basics = [
+                    {
+                        "uid": e["uid"],
+                        "card_id": e["card_id"],
+                        "name": CARDS[e["card_id"]]["name"],
+                        "energy_type": CARDS[e["card_id"]].get("energy_type", "Colorless"),
+                    }
+                    for e in sl.attached_energies
+                    if CARDS[e["card_id"]].get("subtype") == "basic"
+                ]
+                if basics:
+                    total_basic += len(basics)
+                    sources.append({
+                        "target": tkey,
+                        "pokemon_name": sl.card_def["name"],
+                        "pokemon_card_id": sl.card_id,
+                        "is_active": is_act,
+                        "energies": basics,
+                    })
+            if total_basic > 0:
+                self.pending_prompts.append({
+                    "pid": pid,
+                    "type": "choose_field_energies",
+                    "effect": "bellowing_thunder_discard",
+                    "title": "⚡ 극뢰격: 트래쉬할 기본 에너지를 원하는 만큼 선택하세요 (장당 70 데미지)",
+                    "damage_per_energy": 70,
+                    "sources": sources,
+                    "_atk": atk,
+                    "_pre_energies": pre_energies,
+                })
+                return
+
         # 2. Compute Raw Damage & Execute Attack Effects
         raw_dmg, notes, ignore_wr = resolve_attack_effects(self, pid, attacker, defender, atk)
+        self._finish_combat_attack(pid, atk, pre_energies, raw_dmg, notes, ignore_wr)
+
+    def _finish_combat_attack(
+        self,
+        pid: int,
+        atk: dict,
+        pre_energies: List[dict],
+        raw_dmg: int,
+        notes: List[str],
+        ignore_wr: bool,
+    ) -> None:
+        p = self.players[pid]
+        opp = self.players[1 - pid]
+        attacker = p.active
+        defender = opp.active
+        if not attacker or not defender:
+            return
 
         # Boomerang Energy check (returns to hand if discarded by an attack!)
         current_uids = {e["uid"] for e in attacker.attached_energies}
@@ -1405,29 +1476,20 @@ class TCGGame:
                     {"type": "ko", "victim_pid": victim_pid, "prize_taken": pval},
                 )
 
-            # 3. Award Prizes (either instant if >= remaining or AI, OR let human pick exact Prize slot(s)!)
+            # 3. Award Prizes sequentially starting from slot #1 (index 0 -> 1 -> ... -> 5)
             if total_prizes_to_take > 0:
                 rem_indices = [i for i, c in enumerate(killer.prizes) if c is not None]
-                if len(rem_indices) <= total_prizes_to_take or killer.is_ai:
-                    for idx in rem_indices[:total_prizes_to_take]:
-                        pcard = killer.prizes[idx]
-                        killer.prizes[idx] = None
-                        killer.hand.append(pcard)
-                        killer.prizes_taken += 1
-                    self._log(
-                        f"🎴 {killer.name} 님이 프라이즈 카드를 획득했습니다! (남은 프라이즈: {self.remaining_prizes_count(killer_pid)}장)",
-                        "ko",
-                    )
-                else:
-                    # Human selects individual Prize slot(s) 1..6 just like offline!
-                    self.pending_prompts.append({
-                        "pid": killer_pid,
-                        "type": "choose_prizes",
-                        "effect": "ko_prizes",
-                        "count": total_prizes_to_take,
-                        "available_slots": rem_indices,
-                        "title": f"🎴 상대 포켓몬 기절! 6장의 프라이즈 중 가져올 카드 {total_prizes_to_take}장을 직접 선택하세요",
-                    })
+                taken_indices = rem_indices[:total_prizes_to_take]
+                for idx in taken_indices:
+                    pcard = killer.prizes[idx]
+                    killer.prizes[idx] = None
+                    killer.hand.append(pcard)
+                    killer.prizes_taken += 1
+                slot_labels = ", ".join(f"#{i + 1}" for i in taken_indices)
+                self._log(
+                    f"🎴 {killer.name} 님이 프라이즈 카드({slot_labels}) {len(taken_indices)}장을 순서대로 획득했습니다! (남은 프라이즈: {self.remaining_prizes_count(killer_pid)}장)",
+                    "ko",
+                )
 
                 if self.remaining_prizes_count(killer_pid) == 0:
                     self._end_game(killer_pid, f"{killer.name} 님이 프라이즈 카드 6장을 모두 가져가 승리했습니다!")
@@ -1839,6 +1901,45 @@ class TCGGame:
             self._log(f"🛏️ 트래쉬에서 [{CARDS[cid]['name']}]을(를) 패로 회수했습니다.", "trainer")
             return True, "회수 완료"
 
+        if ptype == "choose_field_energies":
+            uids = action.get("energy_uids", [])
+            if not isinstance(uids, list):
+                return False, "트래쉬할 에너지를 올바르게 선택하세요."
+            uid_set = set(uids)
+            valid_uids = {
+                e["uid"]
+                for src in prompt.get("sources", [])
+                for e in src.get("energies", [])
+            }
+            if not uid_set.issubset(valid_uids):
+                return False, "선택한 에너지 중 유효하지 않은 카드가 있습니다."
+
+            discarded = []
+            own_slots = ([p.active] if p.active else []) + list(p.bench)
+            for sl in own_slots:
+                keep = []
+                for e in sl.attached_energies:
+                    if e["uid"] in uid_set:
+                        discarded.append(e)
+                        p.discard.append(e)
+                    else:
+                        keep.append(e)
+                sl.attached_energies = keep
+
+            self.pending_prompts.pop(0)
+            cnt = len(discarded)
+            dmg_per = int(prompt.get("damage_per_energy", 70))
+            notes = [f"기본 에너지 {cnt}장 트래쉬 ({dmg_per}×{cnt})"]
+            self._finish_combat_attack(
+                pid,
+                prompt["_atk"],
+                prompt.get("_pre_energies", []),
+                dmg_per * cnt,
+                notes,
+                False,
+            )
+            return True, f"에너지 {cnt}장 트래쉬 후 공격!"
+
         if ptype == "choose_card":
             chosen_cid = action.get("card_id")
             if chosen_cid == "skip" and prompt.get("allow_skip"):
@@ -1849,6 +1950,61 @@ class TCGGame:
             valid_ids = {o["card_id"] for o in prompt["options"]}
             if chosen_cid not in valid_ids:
                 return False, "목록에 있는 카드를 선택하세요."
+
+            if eff == "crispin_pick_1":
+                found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if not found:
+                    self.rng.shuffle(p.deck)
+                    return True, "대상 소진"
+                p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                p.hand.append(found)
+                first_type = CARDS[chosen_cid].get("energy_type")
+                c1_name = CARDS[chosen_cid]["name"]
+                opts2 = self._dedup_card_options(
+                    p.deck,
+                    lambda cd, ft=first_type: (
+                        cd["category"] == "energy"
+                        and cd.get("subtype") == "basic"
+                        and cd.get("energy_type") != ft
+                    ),
+                )
+                if opts2 and (p.active or p.bench):
+                    self.pending_prompts.insert(0, {
+                        "pid": pid,
+                        "type": "choose_card",
+                        "effect": "crispin_pick_2",
+                        "title": f"🍳 하솔 (2/2): 내 포켓몬에게 붙일 다른 타입의 기본 에너지 선택 (패 획득: [{c1_name}])",
+                        "options": opts2,
+                        "allow_skip": True,
+                    })
+                    self._log(f"🍳 {p.name} 님이 [하솔]로 [{c1_name}]을(를) 패로 가져왔습니다.", "trainer")
+                    return True, "하솔: 부착할 에너지 선택"
+                self.rng.shuffle(p.deck)
+                self._log(f"🍳 {p.name} 님이 [하솔]로 [{c1_name}]을(를) 패로 가져왔습니다!", "trainer")
+                return True, "하솔 완료"
+
+            if eff == "crispin_pick_2":
+                found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if not found:
+                    self.rng.shuffle(p.deck)
+                    return True, "대상 소진"
+                p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                self.rng.shuffle(p.deck)
+                c2_name = CARDS[chosen_cid]["name"]
+                if p.active or p.bench:
+                    self.pending_prompts.insert(0, {
+                        "pid": pid,
+                        "type": "choose_own_pokemon",
+                        "effect": "attach_specific_card",
+                        "card_inst": found,
+                        "title": f"🍳 하솔: [{c2_name}]을(를) 붙일 내 포켓몬을 선택하세요",
+                        "targets": self._list_own_targets(pid, damaged_only=False),
+                    })
+                    return True, "하솔: 에너지 부착 대상 포켓몬 선택"
+                p.hand.append(found)
+                return True, "하솔 완료"
 
             if eff == "recon_directive_top2":
                 top2 = p.deck[:2]
@@ -1974,6 +2130,29 @@ class TCGGame:
             if self.pending_prompts[0]["pid"] == viewer_pid:
                 p_copy = copy.deepcopy(self.pending_prompts[0])
                 p_copy.pop("card_inst", None)
+                p_copy.pop("_atk", None)
+                p_copy.pop("_pre_energies", None)
+                # For full-deck search prompts, attach remaining deck cards so player can prize-check!
+                if p_copy.get("type") == "choose_card":
+                    eff_name = str(p_copy.get("effect", ""))
+                    if eff_name != "recon_directive_top2" and not eff_name.startswith("topn_search:"):
+                        deck_counts: Dict[str, int] = {}
+                        for dc in me.deck:
+                            deck_counts[dc["card_id"]] = deck_counts.get(dc["card_id"], 0) + 1
+                        opt_cids = set()
+                        for opt in p_copy.get("options", []):
+                            opt_cids.add(opt["card_id"])
+                            opt["count"] = deck_counts.get(opt["card_id"], opt.get("count", 1))
+                        cat_order = {"pokemon": 0, "trainer": 1, "energy": 2}
+                        other_opts = self._dedup_card_options(me.deck, lambda cd: cd["id"] not in opt_cids)
+                        other_opts.sort(
+                            key=lambda o: (
+                                cat_order.get(CARDS[o["card_id"]]["category"], 3),
+                                CARDS[o["card_id"]]["name"],
+                            )
+                        )
+                        p_copy["deck_other_cards"] = other_opts
+                        p_copy["deck_total"] = len(me.deck)
                 top_prompt = p_copy
             else:
                 waiting_for_opponent_prompt = True
