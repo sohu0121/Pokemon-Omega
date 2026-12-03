@@ -340,6 +340,23 @@ class TestHIJStandardArena(unittest.TestCase):
         self.assertNotEqual(res["version"], old_ver)
         self.assertEqual(server.HUB.lobby_stats()["version"], res["version"])
 
+    def test_db_korean_name_integrity_and_perfect_order_energies(self):
+        self.assertEqual(CARDS["me3-86"]["name"], "그로우 풀 에너지")
+        self.assertEqual(CARDS["me3-87"]["name"], "록 격투 에너지")
+        self.assertEqual(CARDS["me3-88"]["name"], "텔레파시 초 에너지")
+        # Ensure zero ko_name <-> en_name cross-mapping collisions across entire 3,227-card DB
+        ko_to_en = {}
+        en_to_ko = {}
+        for c in CARDS.values():
+            en = c["en_name"]
+            ko = c["name"]
+            if ko in ko_to_en:
+                self.assertEqual(ko_to_en[ko], en, f"ko_name collision: {ko} -> {ko_to_en[ko]} vs {en}")
+            ko_to_en[ko] = en
+            if en in en_to_ko:
+                self.assertEqual(en_to_ko[en], ko, f"en_name collision: {en} -> {en_to_ko[en]} vs {ko}")
+            en_to_ko[en] = ko
+
 
 if __name__ == "__main__":
     unittest.main()

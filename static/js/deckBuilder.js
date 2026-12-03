@@ -171,8 +171,28 @@ export class DeckManager {
     this._updateRenderedCardCounts();
   }
 
+  _countByFuncGroup(fg) {
+    if (!fg) return 0;
+    let n = 0;
+    for (const id of this.workingCards) {
+      if (this.cards[id]?.func_group === fg) n++;
+    }
+    return n;
+  }
+
   removeCard(cid) {
-    const idx = this.workingCards.lastIndexOf(cid);
+    let idx = this.workingCards.lastIndexOf(cid);
+    if (idx === -1 && this.dedupPrints) {
+      const fg = this.cards[cid]?.func_group;
+      if (fg) {
+        for (let i = this.workingCards.length - 1; i >= 0; i--) {
+          if (this.cards[this.workingCards[i]]?.func_group === fg) {
+            idx = i;
+            break;
+          }
+        }
+      }
+    }
     if (idx === -1) return;
     sfx.click();
     this.workingCards.splice(idx, 1);
@@ -642,13 +662,13 @@ export class DeckManager {
   }
 
   _renderCatalogTileHTML(card) {
-    const countExact = this._countByCardId(card.id);
+    const countShown = this.dedupPrints ? this._countByFuncGroup(card.func_group) : this._countByCardId(card.id);
     const countName = this._countByEnName(card.en_name);
     const maxLabel = card.unlimited_copies ? "∞" : card.is_ace_spec ? "1(ACE)" : "4";
     const footer = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span class="tile-deck-count" data-tile-count="${escapeHtml(card.id)}" style="font-size:0.69rem;color:var(--text-muted);">덱: <strong style="color:#fff;">${countExact}</strong>${
-      countName !== countExact ? `(${countName})` : ""
+        <span class="tile-deck-count" data-tile-count="${escapeHtml(card.id)}" style="font-size:0.69rem;color:var(--text-muted);">덱: <strong style="color:#fff;">${countShown}</strong>${
+      countName !== countShown ? `(${countName})` : ""
     }/${maxLabel}</span>
         <div class="deck-list-stepper">
           <button class="step-btn" data-rem-card="${escapeHtml(card.id)}">−</button>
@@ -684,11 +704,11 @@ export class DeckManager {
       const cid = el.dataset.tileCount;
       const card = this.cards[cid];
       if (!card) return;
-      const countExact = this._countByCardId(cid);
+      const countShown = this.dedupPrints ? this._countByFuncGroup(card.func_group) : this._countByCardId(cid);
       const countName = this._countByEnName(card.en_name);
       const maxLabel = card.unlimited_copies ? "∞" : card.is_ace_spec ? "1(ACE)" : "4";
-      el.innerHTML = `덱: <strong style="color:#fff;">${countExact}</strong>${
-        countName !== countExact ? `(${countName})` : ""
+      el.innerHTML = `덱: <strong style="color:#fff;">${countShown}</strong>${
+        countName !== countShown ? `(${countName})` : ""
       }/${maxLabel}`;
     });
   }
@@ -752,7 +772,13 @@ export class DeckManager {
 
     let html = "";
     for (const sec of sections) {
-      const entries = Object.entries(grouped[sec.key]);
+      const entries = Object.entries(grouped[sec.key]).sort(([cidA], [cidB]) => {
+        const a = this.cards[cidA];
+        const b = this.cards[cidB];
+        const nameCmp = (a.name || "").localeCompare(b.name || "", "ko");
+        if (nameCmp !== 0) return nameCmp;
+        return (a.func_group || "").localeCompare(b.func_group || "");
+      });
       if (!entries.length) continue;
       html += `<div class="deck-list-group-header">${sec.label}</div>`;
       for (const [cid, cnt] of entries) {
@@ -770,11 +796,16 @@ export class DeckManager {
             ? "🎓"
             : "🎒";
         const aceMark = c.is_ace_spec ? `<span style="color:#f472b6;font-weight:900;font-size:0.66rem;">[ACE]</span>` : "";
+        const sameNameCnt = this._countByEnName(c.en_name);
+        const altArtTag =
+          sameNameCnt > cnt && !c.unlimited_copies
+            ? `<span style="color:#94a3b8;font-size:0.64rem;margin-left:3px;">(#${escapeHtml(c.number)})</span>`
+            : "";
         html += `
           <div class="deck-list-row" draggable="true" data-deck-cid="${escapeHtml(cid)}" title="좌클릭: 정보 · 우클릭/바깥으로 드래그: 덱에서 제거">
             <div class="deck-list-row-left" data-inspect-card="${escapeHtml(cid)}">
               <span>${icon}</span>
-              <span>${escapeHtml(c.name)} ${aceMark}</span>
+              <span>${escapeHtml(c.name)}${altArtTag} ${aceMark}</span>
             </div>
             <div class="deck-list-stepper">
               <button class="step-btn" data-rem-card="${escapeHtml(cid)}">−</button>
