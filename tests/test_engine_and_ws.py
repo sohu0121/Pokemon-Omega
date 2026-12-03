@@ -492,6 +492,62 @@ class TestHIJStandardArena(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertEqual(p1.active.damage, 270)
 
+    def test_dawn_three_stage_search_and_wallys_compassion(self):
+        from engine.tcg_engine import PokemonSlot
+        deck0 = PRESET_DECKS[0]["cards"]
+        game = TCGGame("DAWN_WALLY", "Human", deck0, "Opp", deck0, p1_is_ai=False, rng_seed=5)
+        game.phase = "main"
+        game.pending_prompts = []
+        game.active_player = 0
+        game.turn_number = 3
+        p0 = game.players[0]
+        p1 = game.players[1]
+
+        p0.active = PokemonSlot({"uid": "mm1", "card_id": "me2pt5-10"}, entered_turn=1)  # Mega Meganium ex
+        p0.active.damage = 200
+        p0.active.attached_energies = [
+            {"uid": "e1", "card_id": "energy-grass"},
+            {"uid": "e2", "card_id": "energy-grass"},
+        ]
+        p0.bench = []
+        p1.active = PokemonSlot({"uid": "o1", "card_id": "me2pt5-158"}, entered_turn=1)
+        p0.prizes = [{"uid": f"pz{i}", "card_id": "energy-grass"} for i in range(6)]
+        p1.prizes = [{"uid": f"opz{i}", "card_id": "energy-fire"} for i in range(6)]
+
+        # 1. Dawn: searches Basic, Stage 1, Stage 2 (1 each)
+        p0.deck = [
+            {"uid": "d1", "card_id": "me1-8"},   # Chikorita (basic)
+            {"uid": "d2", "card_id": "me1-9"},   # Bayleef (stage1)
+            {"uid": "d3", "card_id": "me1-10"},  # Meganium (stage2)
+            {"uid": "d4", "card_id": "energy-grass"},
+        ]
+        p0.hand = [{"uid": "dawn1", "card_id": "me2-87"}]
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": "dawn1"})
+        self.assertTrue(ok, msg)
+        # Pick basic -> stage1 -> stage2
+        for cid in ("me1-8", "me1-9", "me1-10"):
+            pr = game.get_state_for_player(0)["pending_prompt"]
+            self.assertEqual(pr["type"], "choose_card")
+            self.assertIn(cid, {o["card_id"] for o in pr["options"]})
+            ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": cid})
+            self.assertTrue(ok, msg)
+        hand_cids = {c["card_id"] for c in p0.hand}
+        self.assertTrue({"me1-8", "me1-9", "me1-10"}.issubset(hand_cids))
+
+        # 2. Wally's Compassion: heals all damage from Mega Evolution ex & returns attached energies to hand!
+        game.supporter_played = False
+        p0.hand.append({"uid": "wally1", "card_id": "me1-132"})
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": "wally1"})
+        self.assertTrue(ok, msg)
+        pr_w = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr_w["type"], "choose_own_pokemon")
+        self.assertEqual(pr_w["effect"], "wallys_compassion")
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "target": "active"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(p0.active.damage, 0)
+        self.assertEqual(len(p0.active.attached_energies), 0)
+        self.assertEqual(sum(1 for c in p0.hand if c["card_id"] == "energy-grass"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

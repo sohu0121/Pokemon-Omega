@@ -87,6 +87,58 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         game._log(f"💎 {p.name} 님이 [브라이어] 사용! 이번 차례 테라스탈 포켓몬 기술로 상대 배틀 포켓몬 기절 시 프라이즈를 1장 더 가져옵니다!", "trainer")
         return True, "브라이어 적용!"
 
+    if en_name == "Dawn":
+        if not p.deck:
+            return False, "덱에 남은 카드가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        queued = 0
+        for step_idx, (st_key, st_label) in enumerate(
+            (("basic", "기본 포켓몬"), ("stage1", "1진화 포켓몬"), ("stage2", "2진화 포켓몬")), 1
+        ):
+            opts = game._dedup_card_options(
+                p.deck,
+                lambda cd, sk=st_key: cd["category"] == "pokemon" and cd.get("stage") == sk,
+            )
+            if opts:
+                game.pending_prompts.append({
+                    "pid": pid,
+                    "type": "choose_card",
+                    "effect": "deck_search_pokemon",
+                    "title": f"✨ 빛나 ({step_idx}/3): 덱에서 패로 가져올 [{st_label}] 1장을 선택하세요",
+                    "options": opts,
+                    "allow_skip": True,
+                })
+                queued += 1
+        if queued == 0:
+            game.rng.shuffle(p.deck)
+            game._log(f"✨ {p.name} 님이 [빛나]를 사용했지만 덱에 가져올 포켓몬이 없었습니다.", "trainer")
+            return True, "대상 없음"
+        return True, "빛나: 포켓몬 선택"
+
+    if en_name == "Wally's Compassion":
+        mega_targets = [
+            {
+                "target": tkey,
+                "name": sl.card_def["name"],
+                "card_id": sl.card_id,
+                "damage": sl.damage,
+                "max_hp": sl.effective_max_hp(game, pid),
+            }
+            for tkey, sl in ([("active", p.active)] if p.active else []) + [(f"bench:{i}", b) for i, b in enumerate(p.bench)]
+            if sl.card_def.get("is_mega") and sl.damage > 0
+        ]
+        if not mega_targets:
+            return False, "데미지를 입은 내 메가진화 포켓몬 ex가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "wallys_compassion",
+            "title": "💚 민진의 헤아림: HP를 모두 회복하고 에너지를 패로 되돌릴 메가진화 ex 선택",
+            "targets": mega_targets,
+        })
+        return True, "민진의 헤아림 대상 선택"
+
     if en_name == "Crispin":
         opts = game._dedup_card_options(
             p.deck,

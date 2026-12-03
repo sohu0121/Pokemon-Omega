@@ -1803,6 +1803,16 @@ class TCGGame:
                         "title": "🍬 이상한사탕: 진화시킬 패의 2진화 포켓몬 선택",
                         "options": s2_opts,
                     })
+            elif eff == "wallys_compassion":
+                healed = slot.damage
+                slot.damage = 0
+                returned_energies = list(slot.attached_energies)
+                slot.attached_energies = []
+                p.hand.extend(returned_energies)
+                self._log(
+                    f"💚 [민진의 헤아림]! [{slot.card_def['name']}]의 HP를 {healed} 모두 회복하고 붙어 있던 에너지 {len(returned_energies)}장을 패로 되돌렸습니다!",
+                    "trainer",
+                )
             elif eff.startswith("generic_heal:"):
                 parts = eff.split(":")
                 amt = int(parts[1])
