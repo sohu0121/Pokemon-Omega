@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: pokemon-omega
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: ""
+    startCommand: python3 server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9

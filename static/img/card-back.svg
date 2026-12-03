@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 245 342" width="245" height="342">
+  <defs>
+    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="50%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <radialGradient id="swirlBg" cx="50%" cy="50%" r="65%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="38%" stop-color="#1d4ed8"/>
+      <stop offset="75%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#090d1f"/>
+    </radialGradient>
+    <radialGradient id="ballRed" cx="38%" cy="32%" r="65%">
+      <stop offset="0%" stop-color="#ff6b6b"/>
+      <stop offset="55%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#991b1b"/>
+    </radialGradient>
+    <radialGradient id="ballWhite" cx="40%" cy="65%" r="65%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="70%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </radialGradient>
+    <linearGradient id="goldText" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="55%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#ca8a04"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Card Border -->
+  <rect x="0" y="0" width="245" height="342" rx="14" fill="url(#frameGrad)"/>
+  <rect x="10" y="10" width="225" height="322" rx="9" fill="url(#swirlBg)" stroke="#60a5fa" stroke-width="1.5"/>
+
+  <!-- Energy Vortex Swirls -->
+  <g opacity="0.34" fill="none" stroke="#93c5fd" stroke-linecap="round">
+    <ellipse cx="122.5" cy="171" rx="95" ry="132" stroke-width="3" transform="rotate(-18 122.5 171)"/>
+    <ellipse cx="122.5" cy="171" rx="76" ry="108" stroke-width="2.5" transform="rotate(22 122.5 171)"/>
+    <ellipse cx="122.5" cy="171" rx="58" ry="82" stroke-width="2" transform="rotate(-35 122.5 171)"/>
+    <circle cx="122.5" cy="171" r="68" stroke="#38bdf8" stroke-width="2" stroke-dasharray="10 7"/>
+  </g>
+
+  <!-- Top POKÉMON Emblem -->
+  <g transform="translate(122.5, 48)">
+    <rect x="-78" y="-17" width="156" height="32" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#facc15" stroke-width="2"/>
+    <text x="0" y="6" text-anchor="middle" font-family="Arial Black, Impact, sans-serif" font-weight="900" font-size="20" letter-spacing="2" fill="url(#goldText)" stroke="#1e3a8a" stroke-width="0.8">POKÉMON</text>
+  </g>
+
+  <!-- Center Poké Ball -->
+  <g transform="translate(122.5, 171) rotate(-14)">
+    <circle cx="0" cy="0" r="54" fill="#090d1f" opacity="0.55"/>
+    <!-- Top Red Half -->
+    <path d="M -50 0 A 50 50 0 0 1 50 0 Z" fill="url(#ballRed)"/>
+    <!-- Bottom White Half -->
+    <path d="M -50 0 A 50 50 0 0 0 50 0 Z" fill="url(#ballWhite)"/>
+    <!-- Outer Rim & Center Band -->
+    <circle cx="0" cy="0" r="50" fill="none" stroke="#0f172a" stroke-width="5.5"/>
+    <line x1="-50" y1="0" x2="50" y2="0" stroke="#0f172a" stroke-width="7"/>
+    <!-- Center Button -->
+    <circle cx="0" cy="0" r="16" fill="#0f172a"/>
+    <circle cx="0" cy="0" r="11" fill="#f8fafc"/>
+    <circle cx="0" cy="0" r="6.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.2"/>
+  </g>
+
+  <!-- Bottom Upside-Down POKÉMON Emblem (authentic symmetrical back) -->
+  <g transform="translate(122.5, 294) rotate(180)">
+    <rect x="-78" y="-17" width="156" height="32" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#facc15" stroke-width="2"/>
+    <text x="0" y="6" text-anchor="middle" font-family="Arial Black, Impact, sans-serif" font-weight="900" font-size="20" letter-spacing="2" fill="url(#goldText)" stroke="#1e3a8a" stroke-width="0.8">POKÉMON</text>
+  </g>
+</svg>

@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pokémon TCG Arena — H·I·J 스탠다드 오프라인 룰 멀티플레이</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <!-- Top App Bar -->
+  <header class="topbar" id="app-topbar">
+    <div class="brand" id="brand-logo">
+      <span class="pokeball-icon" aria-hidden="true"></span>
+      <div>
+        <h1>Pokémon TCG <span class="accent-gold">Arena</span></h1>
+        <p class="subtitle">H·I·J 스탠다드 전체 3,227장 DB · 오프라인 동일 규칙 · 실시간 멀티플레이</p>
+      </div>
+    </div>
+
+    <nav class="main-nav" id="main-nav">
+      <button class="nav-btn active" data-screen="lobby">⚔️ 대전 로비</button>
+      <button class="nav-btn" data-screen="deckbuilder">🃏 H·I·J 덱 빌더 (3,227장)</button>
+      <button class="nav-btn" data-screen="rules">📖 오프라인 스탠다드 규칙</button>
+    </nav>
+
+    <div class="topbar-status">
+      <div class="live-pill" title="실시간 서버 상태">
+        <span class="conn-dot" id="conn-dot"></span>
+        <span id="conn-label">연결 중...</span>
+        <span class="divider">|</span>
+        <span>접속 <strong id="stat-online">1</strong></span>
+        <span class="divider">·</span>
+        <span>대기열 <strong id="stat-queue">0</strong></span>
+      </div>
+      <button class="icon-btn" id="btn-open-settings" title="게임 설정 (카드 언어 / 효과음)">⚙️</button>
+      <button class="icon-btn" id="btn-sound-toggle" title="효과음 켜기/끄기">🔊</button>
+    </div>
+  </header>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- ===================================================================== -->
+  <!-- SCREEN 1: LOBBY & MATCHMAKING                                         -->
+  <!-- ===================================================================== -->
+  <main id="screen-lobby" class="screen active">
+    <div class="lobby-container">
+      <section class="glass-panel trainer-bar">
+        <div class="trainer-profile">
+          <label for="input-trainer-name">트레이너 닉네임</label>
+          <div class="trainer-input-row">
+            <input type="text" id="input-trainer-name" maxlength="18" placeholder="트레이너 이름 입력" value="레드" />
+          </div>
+        </div>
+
+        <div class="active-deck-picker">
+          <div class="deck-picker-head">
+            <label for="select-active-deck">출전 H·I·J 60장 스탠다드 덱</label>
+            <button class="btn btn-sm btn-outline" id="btn-goto-deckbuilder">🛠️ 3,227장 DB에서 덱 편집 / 제작</button>
+          </div>
+          <select id="select-active-deck" class="deck-select"></select>
+          <p id="selected-deck-desc" class="deck-desc-hint"></p>
+        </div>
+      </section>
+
+      <section class="modes-grid">
+        <article class="mode-card mode-quick">
+          <div class="mode-badge">실시간 PVP</div>
+          <div class="mode-icon">⚡</div>
+          <h2>실시간 자동 매칭</h2>
+          <p>대기열에 참가하여 접속 중인 다른 트레이너와 H·I·J 스탠다드 60장 오프라인 동일 룰 1:1 대전을 펼칩니다.</p>
+          <div id="queue-idle-box" class="mode-actions">
+            <button class="btn btn-primary btn-lg btn-block" id="btn-join-queue">⚡ 자동 매칭 시작</button>
+          </div>
+          <div id="queue-searching-box" class="waiting-box hidden">
+            <div class="spinner-pokeball"></div>
+            <div class="waiting-text">
+              <strong>상대 트레이너 탐색 중...</strong>
+              <span id="queue-timer">00:00</span>
+            </div>
+            <button class="btn btn-danger btn-sm" id="btn-leave-queue">매칭 취소</button>
+          </div>
+        </article>
+
+        <article class="mode-card mode-private">
+          <div class="mode-badge">친구와 1:1</div>
+          <div class="mode-icon">🔑</div>
+          <h2>방 코드 친선전</h2>
+          <p>6자리 방 코드나 초대 링크를 생성해 친구와 대전하거나, 전달받은 방 코드를 입력해 즉시 입장합니다.</p>
+          <div id="room-idle-box" class="mode-actions">
+            <button class="btn btn-gold btn-block" id="btn-create-room">🏠 새 대전방 만들기</button>
+            <div class="or-divider"><span>또는 코드로 입장</span></div>
+            <div class="join-code-row">
+              <input type="text" id="input-room-code" maxlength="6" placeholder="방 코드 6자리" />
+              <button class="btn btn-secondary" id="btn-join-room">참가</button>
+            </div>
+          </div>
+          <div id="room-waiting-box" class="waiting-box hidden">
+            <div class="room-code-label">방 생성 완료! 아래 코드를 공유하세요</div>
+            <div class="room-code-display" id="display-room-code">------</div>
+            <div class="room-share-btns">
+              <button class="btn btn-sm btn-outline" id="btn-copy-code">📋 코드 복사</button>
+              <button class="btn btn-sm btn-outline" id="btn-copy-link">🔗 초대 링크 복사</button>
+            </div>
+            <button class="btn btn-danger btn-sm btn-block" id="btn-cancel-room">방 닫기</button>
+          </div>
+        </article>
+
+        <article class="mode-card mode-ai">
+          <div class="mode-badge">싱글 연습 & 테스트</div>
+          <div class="mode-icon">🤖</div>
+          <h2>H·I·J 전술 AI 대전</h2>
+          <p>드래펄트 ex, 테라파고스 ex, 날뛰는우레 ex, N의 조로아크 ex, 메가리자몽 X·Y ex 등 티어 덱 AI와 연습합니다.</p>
+          <div class="ai-options">
+            <div class="form-row">
+              <label for="select-ai-difficulty">AI 난이도</label>
+              <select id="select-ai-difficulty">
+                <option value="easy">루키 트레이너 (입문)</option>
+                <option value="normal" selected>체육관 관장 (표준)</option>
+                <option value="hard">챔피언 레드 (실전 전술)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="select-ai-deck">AI 상대 티어 덱</label>
+              <select id="select-ai-deck">
+                <option value="random">🎲 랜덤 H·I·J 티어 덱</option>
+              </select>
+            </div>
+          </div>
+          <div class="mode-actions">
+            <button class="btn btn-emerald btn-lg btn-block" id="btn-start-ai">🤖 AI 대전 시작</button>
+          </div>
+        </article>
+      </section>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- SCREEN 2: FULL H·I·J 3,227-CARD DECK BUILDER                          -->
+  <!-- ===================================================================== -->
+  <main id="screen-deckbuilder" class="screen">
+    <div class="deckbuilder-layout">
+      <section class="glass-panel catalog-panel">
+        <div class="catalog-filters">
+          <div class="filter-top-row">
+            <input type="search" id="catalog-search" placeholder="🔍 한글/영문 카드명, 특성, 기술, 효과 검색 (예: 드래펄트, 테라파고스, 절친 포핀, 대공동, ACE SPEC)..." />
+            <select id="catalog-reg-filter" class="stage-select">
+              <option value="all">레귤레이션: H·I·J 전체</option>
+              <option value="H">H 블록</option>
+              <option value="I">I 블록</option>
+              <option value="J">J 블록</option>
+              <option value="Basic">기본 에너지</option>
+            </select>
+            <label class="dedup-toggle" title="체크 해제 시 AR/SAR/SR/UR 일러스트 버전을 모두 표시합니다">
+              <input type="checkbox" id="chk-dedup-prints" checked />
+              <span>동일 성능 통합</span>
+            </label>
+          </div>
+
+          <div class="cat-tabs" id="catalog-cat-tabs">
+            <button class="chip active" data-cat="all">전체</button>
+            <button class="chip" data-cat="pokemon">포켓몬</button>
+            <button class="chip" data-cat="item">아이템</button>
+            <button class="chip" data-cat="supporter">서포터</button>
+            <button class="chip" data-cat="tool">포켓몬의 도구</button>
+            <button class="chip" data-cat="stadium">스타디움</button>
+            <button class="chip" data-cat="energy">에너지</button>
+            <button class="chip" data-cat="ace">✨ ACE SPEC</button>
+          </div>
+
+          <div class="filter-sub-row">
+            <div class="type-chips" id="catalog-type-chips">
+              <button class="type-chip active" data-type="all">전체 속성</button>
+              <button class="type-chip" data-type="Grass">🌿 풀</button>
+              <button class="type-chip" data-type="Fire">🔥 불꽃</button>
+              <button class="type-chip" data-type="Water">💧 물</button>
+              <button class="type-chip" data-type="Lightning">⚡ 번개</button>
+              <button class="type-chip" data-type="Psychic">🔮 초</button>
+              <button class="type-chip" data-type="Fighting">✊ 격투</button>
+              <button class="type-chip" data-type="Darkness">🌑 악</button>
+              <button class="type-chip" data-type="Metal">⚙️ 강철</button>
+              <button class="type-chip" data-type="Dragon">🐉 드래곤</button>
+              <button class="type-chip" data-type="Colorless">⭐ 무색</button>
+            </div>
+
+            <select id="catalog-stage-filter" class="stage-select">
+              <option value="all">모든 진화/특수 룰</option>
+              <option value="basic">기본 포켓몬</option>
+              <option value="stage1">1진화</option>
+              <option value="stage2">2진화</option>
+              <option value="ex">포켓몬 ex (2프라이즈)</option>
+              <option value="tera">💎 테라스탈 (벤치 방어)</option>
+              <option value="mega">🔥 메가진화 ex (3프라이즈)</option>
+              <option value="ancient">고대 (Ancient)</option>
+              <option value="future">미래 (Future)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="catalog-grid" class="catalog-grid"></div>
+
+        <div class="catalog-pagination">
+          <span id="catalog-result-info" class="page-info">검색 결과 0장</span>
+          <div class="page-btns">
+            <button class="btn btn-xs btn-outline" id="btn-prev-page">◀ 이전</button>
+            <span id="catalog-page-label" class="page-info">1 / 1</span>
+            <button class="btn btn-xs btn-outline" id="btn-next-page">다음 ▶</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="glass-panel deck-sidebar">
+        <div class="deck-manage-top">
+          <label>편집 중인 덱</label>
+          <select id="builder-deck-select" class="deck-select"></select>
+          <div class="deck-manage-btns">
+            <button class="btn btn-xs btn-outline" id="btn-new-empty-deck">➕ 빈 덱 생성</button>
+            <button class="btn btn-xs btn-outline" id="btn-clone-deck">📑 복제</button>
+            <button class="btn btn-xs btn-danger-outline" id="btn-delete-deck">🗑️ 삭제</button>
+          </div>
+        </div>
+
+        <div class="deck-name-box">
+          <input type="text" id="builder-deck-name" maxlength="32" placeholder="나만의 H·I·J 덱 이름" />
+        </div>
+
+        <div class="deck-progress-card">
+          <div class="deck-count-row">
+            <span id="builder-total-count" class="big-count">0 / 60장</span>
+            <span id="builder-valid-badge" class="valid-badge invalid">60장 필요</span>
+          </div>
+          <div class="progress-track">
+            <div id="builder-progress-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="deck-breakdown" id="builder-breakdown"></div>
+        </div>
+
+        <div class="deck-helper-row">
+          <button class="btn btn-xs btn-secondary" id="btn-autofill-energy">⚡ 남은 매수 추천 기본 에너지 채우기</button>
+          <button class="btn btn-xs btn-outline" id="btn-clear-deck">비우기</button>
+        </div>
+
+        <div id="builder-card-list" class="builder-card-list"></div>
+
+        <div class="deck-save-footer">
+          <div class="deck-io-row">
+            <button class="btn btn-xs btn-outline" id="btn-export-deck">📤 덱 코드 복사</button>
+            <button class="btn btn-xs btn-outline" id="btn-import-deck">📥 덱 코드 불러오기</button>
+          </div>
+          <button class="btn btn-primary btn-block" id="btn-save-deck">💾 덱 저장 & 출전 덱으로 설정</button>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- SCREEN 3: OFFLINE STANDARD RULES GUIDE                                -->
+  <!-- ===================================================================== -->
+  <main id="screen-rules" class="screen">
+    <div class="rules-container glass-panel">
+      <h2>📖 오프라인 동일 스탠다드 레귤레이션 (H·I·J 블록) 완벽 지원 시스템</h2>
+      <div class="rules-grid">
+        <div class="rule-box">
+          <h3>1️⃣ H·I·J 스탠다드 & ACE SPEC 덱 규칙</h3>
+          <ul>
+            <li>정확히 <strong>60장</strong>, 기본 포켓몬 최소 1장, 동일 이름 카드 최대 <strong>4장</strong>(기본 에너지는 무제한).</li>
+            <li><strong>ACE SPEC 룰</strong>: 아이템·도구·스타디움·특수 에너지를 통틀어 덱에 <strong>단 1장만</strong> 포함 가능!</li>
+            <li><strong>화석 아이템</strong>: 패에서 기본 무색 포켓몬(HP 60, 후퇴 불가, 내 차례 트래쉬 가능)으로 필드에 내보낼 수 있습니다.</li>
+          </ul>
+        </div>
+        <div class="rule-box">
+          <h3>2️⃣ 오프라인 동일 셋업 & 개별 6프라이즈</h3>
+          <ul>
+            <li>오프닝 <strong>동전 던지기 승자</strong>가 직접 <strong>선공 / 후공</strong>을 선택합니다.</li>
+            <li>기본 포켓몬이 없을 시 자동 멀리건 후 상대는 <strong>원하는 매수(0~N장)</strong>만큼 멀리건 보너스를 선택해 뽑습니다.</li>
+            <li>포켓몬 기절 시 <strong>6장의 프라이즈 슬롯 중 원하는 위치의 카드를 직접 클릭</strong>해 획득합니다.</li>
+          </ul>
+        </div>
+        <div class="rule-box">
+          <h3>3️⃣ 스타디움 · 포켓몬의 도구 · 특수 에너지</h3>
+          <ul>
+            <li><strong>스타디움 (턴당 1장)</strong>: 중앙 스타디움 존에 배치! <em>제로의 대공동</em>(테라스탈 보유 시 벤치 8마리 확장), <em>재밍타워</em>(모든 도구 무효화), <em>그라비티마운틴</em>(2진화 HP -30), <em>N의 성</em> 등 완벽 작동.</li>
+            <li><strong>포켓몬의 도구 (포켓몬당 1개)</strong>: <em>반짝이는 결정</em>(테라스탈 에너지 1개 감소), <em>히어로망토</em>(HP+100), <em>풍선/긴급보드</em>, <em>서바이벌깁스</em>, 기술머신 등 지원.</li>
+          </ul>
+        </div>
+        <div class="rule-box">
+          <h3>4️⃣ 테라스탈 · 메가진화 ex · 5대 특수 상태</h3>
+          <ul>
+            <li><strong>테라스탈</strong>: 벤치에 있는 한 기술의 데미지를 받지 않습니다 (단, <em>팬텀다이브/커스드봄</em> 등 '데미지 카운터' 올리기는 유효!).</li>
+            <li><strong>메가진화 포켓몬 ex</strong>: 기절 시 상대가 <strong>프라이즈 3장</strong>을 가져갑니다 (일반 ex는 2장).</li>
+            <li><strong>5대 특수 상태 & 카드 회전</strong>: 독·화상·잠듦(좌회전)·마비(우회전)·<strong>혼란(180도 역방향 + 기술 시 동전 뒷면이면 실패 및 자해 30)</strong> 완벽 반영!</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- SCREEN 4: VERTICAL TOP-VS-BOTTOM TABLETOP BATTLEFIELD                 -->
+  <!-- ===================================================================== -->
+  <main id="screen-battle" class="screen">
+    <div class="battle-arena" id="battle-arena">
+      <div class="playmat">
+        <!-- 1. TOP: Opponent HUD -->
+        <header class="player-hud opponent-hud">
+          <div class="hud-left">
+            <div class="avatar-badge opp-avatar">상대</div>
+            <div>
+              <div class="hud-name-row">
+                <strong id="opp-name">상대 트레이너</strong>
+                <span id="opp-conn-badge" class="mini-badge">접속 중</span>
+              </div>
+              <div class="hud-counts">
+                <span>✋ 패 <b id="opp-hand-count">0</b></span>
+                <span>📚 덱 <b id="opp-deck-count">60</b></span>
+                <button class="link-pill" id="btn-view-opp-discard">🗑️ 트래쉬 <b id="opp-discard-count">0</b></button>
+              </div>
+            </div>
+          </div>
+
+          <div id="opp-hand-fan" class="opp-hand-fan"></div>
+        </header>
+
+        <!-- 2. TABLETOP FIELD GRID: Left Real-Back Prizes | Center Benches & Actives | Right Stadium & Turn -->
+        <section class="tabletop-main-grid" id="tabletop-main-grid">
+          <!-- LEFT COLUMN: Physical 6-Card Face-Down Prize Zones (Opp Top, My Bottom) -->
+          <div class="prizes-side-column">
+            <div class="prize-zone-box opp-prize-box">
+              <div class="prize-zone-title">상대 프라이즈 <span id="opp-prize-num">6</span></div>
+              <div id="opp-prizes-slots" class="prize-board-grid"></div>
+            </div>
+            <div class="prize-zone-box my-prize-box">
+              <div class="prize-zone-title">내 프라이즈 <span id="my-prize-num">6</span></div>
+              <div id="my-prizes-slots" class="prize-board-grid"></div>
+            </div>
+          </div>
+
+          <!-- CENTER COLUMN: Opp Bench -> Opp Active -> VS -> My Active -> My Bench -->
+          <div class="field-center-column" id="trainer-play-dropzone">
+            <div id="trainer-drop-hint" class="trainer-drop-hint hidden">✨ 여기에 카드를 놓아 사용!</div>
+
+            <section class="bench-row opp-bench-row" id="opp-bench-row"></section>
+
+            <div class="active-vertical-column">
+              <div class="active-spot-wrap opp-active-wrap">
+                <span class="spot-side-tag opp-tag">상대 배틀필드</span>
+                <div id="opp-active-slot" class="active-slot"></div>
+              </div>
+
+              <div class="vs-divider-line"><span>⚔️ VS</span></div>
+
+              <div class="active-spot-wrap my-active-wrap">
+                <span class="spot-side-tag my-tag">내 배틀필드</span>
+                <div id="my-active-slot" class="active-slot"></div>
+              </div>
+            </div>
+
+            <section class="bench-row my-bench-row" id="my-bench-row"></section>
+          </div>
+
+          <!-- RIGHT COLUMN: Opp Discard (Top) | Stadium & Turn Status (Center) | My Discard (Bottom) -->
+          <div class="stadium-and-status-column">
+            <div class="discard-zone-wrap opp-discard-wrap">
+              <div class="discard-zone-caption">🗑️ 상대 트래쉬 <span id="opp-discard-zone-count">0</span></div>
+              <button type="button" id="opp-discard-zone" class="discard-pile-slot" title="클릭하여 상대 트래쉬 목록 보기"></button>
+            </div>
+
+            <div class="right-center-group">
+              <div class="stadium-wing">
+                <div class="zone-caption">🏟️ 스타디움 존</div>
+                <div id="stadium-slot" class="stadium-slot"></div>
+              </div>
+
+              <div class="vs-center-strip">
+                <div id="turn-banner" class="turn-banner">대전 준비</div>
+                <div id="turn-subinfo" class="turn-subinfo">오프닝 동전 던지기</div>
+                <div id="turn-flags-bar" class="turn-flags-bar"></div>
+                <div id="emote-bubble-anchor" class="emote-bubble-anchor"></div>
+              </div>
+
+              <div id="targeting-banner" class="targeting-banner hidden">
+                <div id="targeting-text">대상을 선택하세요</div>
+                <button class="btn btn-xs btn-danger" id="btn-cancel-targeting">선택 취소</button>
+              </div>
+            </div>
+
+            <div class="discard-zone-wrap my-discard-wrap">
+              <div class="discard-zone-caption">🗑️ 내 트래쉬 <span id="my-discard-zone-count">0</span></div>
+              <button type="button" id="my-discard-zone" class="discard-pile-slot" title="클릭하여 내 트래쉬 목록 보기"></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. BOTTOM: My HUD + Hand -->
+        <footer class="my-footer-zone">
+          <div class="my-hud-bar">
+            <div class="hud-left">
+              <div class="avatar-badge my-avatar">나</div>
+              <div>
+                <strong id="my-name">트레이너</strong>
+                <div class="hud-counts">
+                  <span>✋ 패 <b id="my-hand-count">0</b></span>
+                  <span>📚 덱 <b id="my-deck-count">60</b></span>
+                  <button class="link-pill" id="btn-view-my-discard">🗑️ 트래쉬 <b id="my-discard-count">0</b></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="battle-command-bar" id="battle-command-bar"></div>
+          </div>
+
+          <div id="my-hand-tray" class="my-hand-tray"></div>
+        </footer>
+      </div>
+
+      <!-- Right Sidebar: Active Attacks, Abilities & Battle Log -->
+      <aside class="battle-sidebar">
+        <div class="sidebar-card active-inspector" id="active-command-panel">
+          <h3>⚔️ 배틀 커맨드</h3>
+          <div id="command-panel-body" class="command-panel-body"></div>
+        </div>
+
+        <div class="sidebar-card log-panel">
+          <div class="log-head">
+            <h3>📜 배틀 로그</h3>
+            <div class="emote-bar">
+              <button class="emote-btn" data-emote="잘 부탁해! 👋" title="인사">👋</button>
+              <button class="emote-btn" data-emote="좋은 승부야! 🔥" title="열정">🔥</button>
+              <button class="emote-btn" data-emote="멋진 한 수네! ✨" title="칭찬">✨</button>
+              <button class="emote-btn" data-emote="생각 중... 🤔" title="고민">🤔</button>
+            </div>
+          </div>
+          <div id="battle-log-list" class="battle-log-list"></div>
+          <div class="sidebar-bottom-btns">
+            <button class="btn btn-xs btn-danger-outline btn-block" id="btn-surrender">🏳️ 항복 / 로비로 나가기</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- MODALS                                                                -->
+  <!-- ===================================================================== -->
+  <div id="modal-card-detail" class="modal-backdrop hidden">
+    <div class="modal-box card-detail-modal">
+      <button class="modal-close" id="btn-close-card-modal">✕</button>
+      <div id="card-detail-content"></div>
+    </div>
+  </div>
+
+  <div id="modal-prompt" class="modal-backdrop hidden">
+    <div class="modal-box prompt-modal">
+      <h3 id="prompt-modal-title">선택하세요</h3>
+      <p id="prompt-modal-sub" class="prompt-sub"></p>
+      <div id="prompt-modal-options" class="prompt-options-grid"></div>
+      <div id="prompt-modal-footer" class="prompt-footer"></div>
+    </div>
+  </div>
+
+  <div id="modal-pile-viewer" class="modal-backdrop hidden">
+    <div class="modal-box prompt-modal">
+      <div class="modal-header-row">
+        <h3 id="pile-viewer-title">트래쉬 확인</h3>
+        <button class="modal-close-inline" id="btn-close-pile-modal">닫기 ✕</button>
+      </div>
+      <div id="pile-viewer-grid" class="prompt-options-grid"></div>
+    </div>
+  </div>
+
+  <div id="modal-settings" class="modal-backdrop hidden">
+    <div class="modal-box settings-modal">
+      <div class="modal-header-row">
+        <h3>⚙️ 게임 설정</h3>
+        <button class="modal-close-inline" id="btn-close-settings">닫기 ✕</button>
+      </div>
+      <div class="settings-section">
+        <label class="settings-label">🃏 카드 이미지 언어</label>
+        <p class="settings-desc">선택한 언어의 공식 포켓몬 카드 이미지로 배틀필드·패·덱 빌더가 즉시 전환됩니다.</p>
+        <div class="lang-choice-row">
+          <button class="lang-choice-btn active" data-set-card-lang="ko">
+            <span class="lang-flag">🇰🇷</span>
+            <strong>한국어 (한글판)</strong>
+            <small>포켓몬코리아 공식 카드 이미지</small>
+          </button>
+          <button class="lang-choice-btn" data-set-card-lang="en">
+            <span class="lang-flag">🇺🇸</span>
+            <strong>English (영어판)</strong>
+            <small>Official English TCG Scans</small>
+          </button>
+        </div>
+      </div>
+      <div class="settings-section">
+        <label class="settings-toggle-row">
+          <span>🔊 게임 효과음 (공격 · 진화 · 에너지)</span>
+          <input type="checkbox" id="chk-settings-sound" checked />
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-game-over" class="modal-backdrop hidden">
+    <div class="modal-box gameover-modal">
+      <div id="gameover-badge" class="gameover-badge">VICTORY</div>
+      <h2 id="gameover-title">승리했습니다!</h2>
+      <p id="gameover-reason"></p>
+      <div class="gameover-actions">
+        <button class="btn btn-primary btn-lg" id="btn-back-to-lobby">🏠 대전 로비로 돌아가기</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
