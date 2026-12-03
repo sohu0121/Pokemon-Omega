@@ -22,6 +22,7 @@ from engine.effect_interpreter import (
     execute_pokemon_ability,
     execute_trainer_effect,
     resolve_attack_effects,
+    trigger_on_bench_ability,
     trigger_on_evolve_ability,
 )
 
@@ -311,6 +312,7 @@ class TCGGame:
         self.supporter_played: bool = False
         self.stadium_played: bool = False
         self.retreated: bool = False
+        self.last_ditch_used_turn: int = -1
         self.pluspower_bonus: int = 0
         self.ex_damage_boost: int = 0
         self.type_damage_boost: Dict[str, int] = {}
@@ -364,6 +366,15 @@ class TCGGame:
         if not self.stadium:
             return None
         return CARDS[self.stadium["card"]["card_id"]]["en_name"]
+
+    def can_evolve_bypass_turn_limit(self, slot: PokemonSlot, evo_def: dict) -> bool:
+        """Card effect overrides general rule: Forest of Vitality lets Grass Pokémon evolve into Grass Pokémon on the turn played (after first turn)."""
+        return (
+            self.active_stadium_en_name() == "Forest of Vitality"
+            and self.turn_number > 2
+            and slot.card_def.get("type") == "Grass"
+            and evo_def.get("type") == "Grass"
+        )
 
     def max_bench_size(self, pid: int) -> int:
         if self.active_stadium_en_name() == "Area Zero Underdepths":
@@ -830,12 +841,14 @@ class TCGGame:
                 return False, "기본 포켓몬만 바로 벤치에 내보낼 수 있습니다."
 
             p.hand = [c for c in p.hand if c["uid"] != uid]
-            p.bench.append(PokemonSlot(card_inst, entered_turn=self.turn_number))
+            new_slot = PokemonSlot(card_inst, entered_turn=self.turn_number)
+            p.bench.append(new_slot)
             self._log(f"🐾 {p.name} → 벤치에 [{cdef['name']}] 배치!", "action", {
                 "type": "bench_play",
                 "pid": pid,
                 "card_id": cdef["id"],
             })
+            trigger_on_bench_ability(self, pid, new_slot)
             return True, "벤치 배치 완료"
 
         if atype == "attach_energy":
@@ -955,7 +968,7 @@ class TCGGame:
                 return False, "대상 포켓몬이 없습니다."
             if slot.card_def["en_name"] != evo_def.get("evolves_from"):
                 return False, f"[{evo_def['name']}]은(는) [{evo_def.get('evolves_from_name')}]에서 진화합니다."
-            if slot.entered_turn >= self.turn_number:
+            if slot.entered_turn >= self.turn_number and not self.can_evolve_bypass_turn_limit(slot, evo_def):
                 return False, "이번 차례에 내보냈거나 진화한 포켓몬은 바로 진화시킬 수 없습니다."
 
             old_name = slot.card_def["name"]
@@ -1951,6 +1964,47 @@ class TCGGame:
             if chosen_cid not in valid_ids:
                 return False, "목록에 있는 카드를 선택하세요."
 
+            if eff.startswith("bug_catching_set:"):
+                step_num = int(eff.split(":")[1])
+                top_uids = set(prompt.get("top_uids", []))
+                found = next((c for c in p.deck if c["uid"] in top_uids and c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if not found:
+                    self.rng.shuffle(p.deck)
+                    return True, "대상 소진"
+                p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                p.hand.append(found)
+                top_uids.discard(found["uid"])
+                self._log(f"🪲 {p.name} 님이 [곤충채집세트]로 [{CARDS[chosen_cid]['name']}]을(를) 패로 가져왔습니다.", "trainer")
+                if step_num == 1:
+                    rem_top = [c for c in p.deck if c["uid"] in top_uids]
+                    match_fn = lambda cd: (cd["category"] == "pokemon" and cd.get("type") == "Grass") or cd["id"] == "energy-grass"
+                    opts2 = self._dedup_card_options(rem_top, match_fn)
+                    if opts2:
+                        self.pending_prompts.insert(0, {
+                            "pid": pid,
+                            "type": "choose_card",
+                            "effect": "bug_catching_set:2",
+                            "top_uids": list(top_uids),
+                            "title": "🪲 곤충채집세트 (2/2): 추가로 가져올 카드 1장 선택 (넘기기 가능)",
+                            "options": opts2,
+                            "allow_skip": True,
+                        })
+                        return True, "곤충채집세트 2번째 선택"
+                self.rng.shuffle(p.deck)
+                return True, "곤충채집세트 완료"
+
+            if eff == "last_ditch_supporter":
+                found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if found:
+                    p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                    p.hand.append(found)
+                    self.last_ditch_used_turn = self.turn_number
+                    self._log(f"🐱 {p.name} 님이 [비장의 수단 캐치]로 [{CARDS[chosen_cid]['name']}]을(를) 패로 가져왔습니다!", "ability")
+                self.rng.shuffle(p.deck)
+                return True, "비장의 수단 캐치 완료"
+
             if eff == "crispin_pick_1":
                 found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
                 self.pending_prompts.pop(0)
@@ -2132,10 +2186,16 @@ class TCGGame:
                 p_copy.pop("card_inst", None)
                 p_copy.pop("_atk", None)
                 p_copy.pop("_pre_energies", None)
-                # For full-deck search prompts, attach remaining deck cards so player can prize-check!
+                # For deck search prompts, attach remaining deck cards so player can prize-check!
                 if p_copy.get("type") == "choose_card":
                     eff_name = str(p_copy.get("effect", ""))
-                    if eff_name != "recon_directive_top2" and not eff_name.startswith("topn_search:"):
+                    if eff_name.startswith("bug_catching_set:"):
+                        top_uid_set = set(p_copy.pop("top_uids", []))
+                        top_pool = [dc for dc in me.deck if dc["uid"] in top_uid_set]
+                        opt_cids = {o["card_id"] for o in p_copy.get("options", [])}
+                        p_copy["deck_other_cards"] = self._dedup_card_options(top_pool, lambda cd: cd["id"] not in opt_cids)
+                        p_copy["deck_total"] = len(top_pool)
+                    elif eff_name != "recon_directive_top2" and not eff_name.startswith("topn_search:"):
                         deck_counts: Dict[str, int] = {}
                         for dc in me.deck:
                             deck_counts[dc["card_id"]] = deck_counts.get(dc["card_id"], 0) + 1

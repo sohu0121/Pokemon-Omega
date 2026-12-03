@@ -357,6 +357,96 @@ class TestHIJStandardArena(unittest.TestCase):
                 self.assertEqual(en_to_ko[en], ko, f"en_name collision: {en} -> {en_to_ko[en]} vs {ko}")
             en_to_ko[en] = ko
 
+    def test_forest_of_vitality_poke_pad_bug_catching_set_and_meowth_ex(self):
+        from engine.tcg_engine import PokemonSlot
+        deck0 = PRESET_DECKS[0]["cards"]
+        game = TCGGame("RULES2026", "Human", deck0, "Opp", deck0, p1_is_ai=False, rng_seed=9)
+        game.phase = "main"
+        game.pending_prompts = []
+        game.active_player = 0
+        game.turn_number = 3
+        p0 = game.players[0]
+        p1 = game.players[1]
+
+        uid_seq = [0]
+        def mk(cid):
+            uid_seq[0] += 1
+            return {"uid": f"r-{uid_seq[0]}", "card_id": cid}
+
+        # Find a Grass basic + its Grass stage1 evolution
+        grass_s1 = next(
+            c for c in CARDS.values()
+            if c["category"] == "pokemon" and c.get("type") == "Grass" and c.get("stage") == "stage1"
+            and any(b["category"] == "pokemon" and b.get("type") == "Grass" and b.get("stage") == "basic" and b["en_name"] == c.get("evolves_from") for b in CARDS.values())
+        )
+        grass_basic = next(
+            b for b in CARDS.values()
+            if b["category"] == "pokemon" and b.get("type") == "Grass" and b.get("stage") == "basic" and b["en_name"] == grass_s1["evolves_from"]
+        )
+
+        p0.active = PokemonSlot(mk(grass_basic["id"]), entered_turn=3)  # Just played this turn!
+        p0.bench = []
+        p1.active = PokemonSlot(mk("me2pt5-158"), entered_turn=1)
+        p0.prizes = [mk("energy-grass") for _ in range(6)]
+        p1.prizes = [mk("energy-fire") for _ in range(6)]
+
+        # 1. Forest of Vitality: allows Grass Pokemon played THIS turn to evolve immediately!
+        evo_card = mk(grass_s1["id"])
+        p0.hand = [evo_card]
+        # Without Forest of Vitality -> blocked
+        ok, _ = game.handle_action(0, {"type": "evolve", "hand_uid": evo_card["uid"], "target": "active"})
+        self.assertFalse(ok)
+        # Play Forest of Vitality -> now allowed!
+        forest_card = mk("me1-117")
+        p0.hand.append(forest_card)
+        ok, msg = game.handle_action(0, {"type": "play_stadium", "hand_uid": forest_card["uid"]})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "evolve", "hand_uid": evo_card["uid"], "target": "active"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(p0.active.card_id, grass_s1["id"])
+
+        # 2. Poké Pad: excludes Rule Box Pokemon (ex / Mega)
+        p0.deck = [mk("sv5-123"), mk("me2pt5-158")]  # Raging Bolt ex + Dreepy (non-rulebox)
+        pad_card = mk("me2pt5-198")
+        p0.hand.append(pad_card)
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": pad_card["uid"]})
+        self.assertTrue(ok, msg)
+        pr_pad = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr_pad["type"], "choose_card")
+        opt_ids = {o["card_id"] for o in pr_pad["options"]}
+        self.assertIn("me2pt5-158", opt_ids)
+        self.assertNotIn("sv5-123", opt_ids)
+        game.handle_action(0, {"type": "prompt_response", "card_id": "skip"})
+
+        # 3. Bug Catching Set: manual choice up to 2, allowing 0 (skip)!
+        p0.deck = [mk("energy-grass"), mk(grass_basic["id"]), mk("me2pt5-158")]
+        bcs_card = mk("sv6-143")
+        p0.hand.append(bcs_card)
+        hand_before = len(p0.hand) - 1
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": bcs_card["uid"]})
+        self.assertTrue(ok, msg)
+        pr_bcs = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr_bcs["effect"], "bug_catching_set:1")
+        self.assertTrue(pr_bcs["allow_skip"])
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "skip"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(p0.hand), hand_before)  # 0 cards taken!
+
+        # 4. Meowth ex (Last-Ditch Catch): triggers ONCE when played onto Bench, CANNOT be reused via use_ability!
+        p0.deck = [mk("sv7-133"), mk("energy-grass")]
+        meowth_card = mk("me3-62")
+        p0.hand.append(meowth_card)
+        ok, msg = game.handle_action(0, {"type": "play_basic_bench", "hand_uid": meowth_card["uid"]})
+        self.assertTrue(ok, msg)
+        pr_m = game.get_state_for_player(0)["pending_prompt"]
+        self.assertEqual(pr_m["effect"], "last_ditch_supporter")
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "sv7-133"})
+        self.assertTrue(ok, msg)
+        self.assertTrue(any(c["card_id"] == "sv7-133" for c in p0.hand))
+        # Trying to manually activate Meowth ex's ability later MUST fail!
+        ok, _ = game.handle_action(0, {"type": "use_ability", "source": "bench:0", "ability_index": 0})
+        self.assertFalse(ok)
+
 
 if __name__ == "__main__":
     unittest.main()

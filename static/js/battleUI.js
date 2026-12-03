@@ -326,12 +326,16 @@ export class BattleUI {
       if (state.turn_number <= 2) {
         return { allowed: false, reason: "양 플레이어의 첫 번째 차례에는 포켓몬을 진화시킬 수 없습니다." };
       }
+      const forestActive = Boolean(state.stadium && this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality");
+      const canEvoSlot = (sl) =>
+        sl.en_name === card.evolves_from &&
+        (sl.entered_turn < state.turn_number || (forestActive && sl.type === "Grass" && card.type === "Grass"));
       const valid = new Set();
-      if (state.me.active && state.me.active.en_name === card.evolves_from && state.me.active.entered_turn < state.turn_number) {
+      if (state.me.active && canEvoSlot(state.me.active)) {
         valid.add("active");
       }
       state.me.bench.forEach((b, idx) => {
-        if (b.en_name === card.evolves_from && b.entered_turn < state.turn_number) {
+        if (canEvoSlot(b)) {
           valid.add(`bench:${idx}`);
         }
       });
@@ -786,11 +790,12 @@ export class BattleUI {
       (cdef.abilities || []).forEach((ab, abIdx) => {
         const low = (ab.en_text || "").toLowerCase();
         const isPassive =
-          !low.includes("once during your turn") &&
-          !low.includes("as often as you like") &&
-          !["Recon Directive", "Teal Dance", "Flip the Script", "Fan Call", "Cursed Blast", "Adrena-Brain", "Trade", "Solar Transfer"].includes(
-            ab.en_name
-          );
+          low.includes("when you play this pokémon from your hand") ||
+          (!low.includes("once during your turn") &&
+            !low.includes("as often as you like") &&
+            !["Recon Directive", "Teal Dance", "Flip the Script", "Fan Call", "Cursed Blast", "Adrena-Brain", "Trade", "Solar Transfer"].includes(
+              ab.en_name
+            ));
         if (!isPassive && (!slot.ability_used || low.includes("as often as you like"))) {
           abilityBtns += `<button class="bp-ability-btn" data-use-ability="${slotKey}|${abIdx}" title="${escapeHtml(
             ab.text || ab.en_text
@@ -1189,8 +1194,13 @@ export class BattleUI {
     }
     if (card.category === "pokemon" && (card.stage === "stage1" || card.stage === "stage2")) {
       if (state.turn_number <= 2) return false;
+      const forestActive = Boolean(state.stadium && this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality");
       const allOwn = [...(state.me.active ? [state.me.active] : []), ...state.me.bench];
-      return allOwn.some((s) => s.en_name === card.evolves_from && s.entered_turn < state.turn_number);
+      return allOwn.some(
+        (s) =>
+          s.en_name === card.evolves_from &&
+          (s.entered_turn < state.turn_number || (forestActive && s.type === "Grass" && card.type === "Grass"))
+      );
     }
     if (card.category === "trainer") {
       if (card.subtype === "stadium") return !state.turn_flags.stadium_played;

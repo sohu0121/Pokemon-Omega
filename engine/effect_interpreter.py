@@ -245,9 +245,12 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         own_slots = ([("active", p.active)] if p.active else []) + [(f"bench:{i}", b) for i, b in enumerate(p.bench)]
         valid_pairs = []
         for tkey, sl in own_slots:
-            if sl.card_def.get("stage") == "basic" and sl.entered_turn < game.turn_number:
+            if sl.card_def.get("stage") == "basic":
                 for s2 in stage2_in_hand:
-                    if can_rare_candy_evolve(sl.card_def["en_name"], CARDS[s2["card_id"]]):
+                    s2_def = CARDS[s2["card_id"]]
+                    if not can_rare_candy_evolve(sl.card_def["en_name"], s2_def):
+                        continue
+                    if sl.entered_turn < game.turn_number or game.can_evolve_bypass_turn_limit(sl, s2_def):
                         valid_pairs.append((tkey, sl, s2))
         if not valid_pairs:
             return False, "진화 가능한 기본 포켓몬(이전 턴 배치)과 매칭되는 2진화 카드가 없습니다."
@@ -426,18 +429,32 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
             return False, "덱에 남은 카드가 없습니다."
         game._consume_trainer_card(pid, card_inst, cdef)
         top7 = p.deck[:7]
-        matches = [
-            c for c in top7
-            if (CARDS[c["card_id"]]["category"] == "pokemon" and CARDS[c["card_id"]].get("type") == "Grass")
-            or c["card_id"] == "energy-grass"
-        ][:2]
-        m_uids = {c["uid"] for c in matches}
-        p.deck = [c for c in p.deck if c["uid"] not in m_uids]
-        p.hand.extend(matches)
-        game.rng.shuffle(p.deck)
-        names = ", ".join(CARDS[c["card_id"]]["name"] for c in matches) if matches else "없음"
-        game._log(f"🪲 {p.name} 님이 [곤충채집세트]로 덱 위 7장에서 [{names}]을(를) 가져왔습니다.", "trainer")
-        return True, "곤충채집세트 완료!"
+        match_fn = lambda cd: (cd["category"] == "pokemon" and cd.get("type") == "Grass") or cd["id"] == "energy-grass"
+        if p.is_ai:
+            matches = [c for c in top7 if match_fn(CARDS[c["card_id"]])][:2]
+            m_uids = {c["uid"] for c in matches}
+            p.deck = [c for c in p.deck if c["uid"] not in m_uids]
+            p.hand.extend(matches)
+            game.rng.shuffle(p.deck)
+            names = ", ".join(CARDS[c["card_id"]]["name"] for c in matches) if matches else "없음"
+            game._log(f"🪲 {p.name} 님이 [곤충채집세트]로 덱 위 7장에서 [{names}]을(를) 가져왔습니다.", "trainer")
+            return True, "곤충채집세트 완료!"
+
+        opts = game._dedup_card_options(top7, match_fn)
+        if not opts:
+            game.rng.shuffle(p.deck)
+            game._log(f"🪲 {p.name} 님이 [곤충채집세트]로 덱 위 7장을 확인했지만 가져올 풀 포켓몬/기본 풀 에너지가 없었습니다.", "trainer")
+            return True, "대상 없음"
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_card",
+            "effect": "bug_catching_set:1",
+            "top_uids": [c["uid"] for c in top7],
+            "title": "🪲 곤충채집세트 (1/2): 덱 위 7장 중 가져올 풀 포켓몬·기본 풀 에너지 선택 (0장도 가능)",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "곤충채집세트 선택"
 
     if en_name == "N's PP Up":
         n_bench = [
@@ -644,6 +661,13 @@ def _interpret_generic_trainer(game, pid: int, card_inst: dict, cdef: dict, en_t
             fn = lambda cd: cd["category"] == "energy" and cd.get("subtype") == "basic"
         elif "energy" in low:
             fn = lambda cd: cd["category"] == "energy"
+        elif "doesn't have a rule box" in low or en_name == "Poké Pad":
+            fn = lambda cd: (
+                cd["category"] == "pokemon"
+                and not cd.get("is_ex")
+                and not cd.get("is_mega")
+                and int(cd.get("prize_value", 1)) == 1
+            )
         elif "evolution" in low or "stage 1" in low or "stage 2" in low:
             fn = lambda cd: cd["category"] == "pokemon" and cd.get("stage") in ("stage1", "stage2")
         elif "basic pokémon" in low:
@@ -895,8 +919,10 @@ def execute_pokemon_ability(game, pid: int, source_key: str, slot, ab: dict) -> 
         return True, "솔라트랜스 대상 선택"
 
     # --- Generic Ability Interpreter for all other activatable Abilities ---
+    if "when you play this pokémon from your hand" in low:
+        return False, "이 특성은 패에서 벤치로 내보내거나 진화시켰을 때만 1번 발동합니다."
     if "once during your turn" not in low and "as often as you like" not in low:
-        return False, "이 특성은 상시 지속(패시브) 또는 진화 시 자동 발동 특성입니다."
+        return False, "이 특성은 상시 지속(패시브) 또는 진화/배치 시 자동 발동 특성입니다."
 
     if "draw" in low:
         m = re.search(r"draw (\d+) cards?", low)
@@ -954,6 +980,56 @@ def execute_pokemon_ability(game, pid: int, source_key: str, slot, ab: dict) -> 
         return True, "에너지 가속 완료!"
 
     return False, "현재 조건을 만족하지 않아 사용할 수 없는 특성입니다."
+
+
+def trigger_on_bench_ability(game, pid: int, slot) -> None:
+    """Handles abilities triggered ONCE when played from hand onto your Bench (e.g., Meowth ex 'Last-Ditch Catch')."""
+    p = game.players[pid]
+    for ab in slot.card_def.get("abilities") or []:
+        en_name = ab.get("en_name", "")
+        en_text = ab.get("en_text", "")
+        low = en_text.lower()
+        if "when you play this pokémon from your hand onto your bench" not in low:
+            continue
+
+        if en_name == "Last-Ditch Catch":
+            if game.last_ditch_used_turn == game.turn_number:
+                continue
+            opts = game._dedup_card_options(
+                p.deck,
+                lambda cd: cd["category"] == "trainer" and cd.get("subtype") == "supporter",
+            )
+            if not opts:
+                continue
+            game.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": "last_ditch_supporter",
+                "title": f"🐱 {ab['name']} ({slot.card_def['name']}): 덱에서 가져올 서포터 1장을 선택하세요 (선택 안 함 가능)",
+                "options": opts,
+                "allow_skip": True,
+            })
+        elif "search your deck" in low and p.deck:
+            if "supporter" in low:
+                fn = lambda cd: cd["category"] == "trainer" and cd.get("subtype") == "supporter"
+            elif "item" in low:
+                fn = lambda cd: cd["category"] == "trainer" and cd.get("subtype") == "item"
+            elif "energy" in low:
+                fn = lambda cd: cd["category"] == "energy"
+            elif "pokémon" in low:
+                fn = lambda cd: cd["category"] == "pokemon"
+            else:
+                fn = None
+            opts = game._dedup_card_options(p.deck, fn)
+            if opts:
+                game.pending_prompts.append({
+                    "pid": pid,
+                    "type": "choose_card",
+                    "effect": "deck_search_any",
+                    "title": f"✨ {ab['name']} ({slot.card_def['name']}): 덱에서 가져올 카드 선택 (선택 안 함 가능)",
+                    "options": opts,
+                    "allow_skip": True,
+                })
 
 
 def trigger_on_evolve_ability(game, pid: int, slot) -> None:
