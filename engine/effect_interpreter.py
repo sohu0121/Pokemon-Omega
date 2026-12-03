@@ -139,6 +139,368 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         })
         return True, "민진의 헤아림 대상 선택"
 
+    # --- Additional H/I/J Staple Trainers & ACE SPECs ---
+    if en_name == "Max Rod":
+        valid = [
+            c for c in p.discard
+            if CARDS[c["card_id"]]["category"] == "pokemon"
+            or (CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic")
+        ]
+        if not valid:
+            return False, "트래쉬에 회수할 포켓몬 또는 기본 에너지가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        opts = game._dedup_card_options(valid)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_discard_card",
+            "effect": "multi_discard_to_hand:pkm_or_basic_energy",
+            "remaining": min(5, len(valid)),
+            "max_count": 5,
+            "title": "🎣 맥스로드 (ACE SPEC): 트래쉬에서 패로 가져올 포켓몬·기본 에너지 선택 (최대 5장)",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "맥스로드 선택"
+
+    if en_name == "Lana's Aid":
+        valid = [
+            c for c in p.discard
+            if (CARDS[c["card_id"]]["category"] == "pokemon" and not CARDS[c["card_id"]].get("is_ex") and not CARDS[c["card_id"]].get("is_mega"))
+            or (CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic")
+        ]
+        if not valid:
+            return False, "트래쉬에 회수할 일반 포켓몬 또는 기본 에너지가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        opts = game._dedup_card_options(valid)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_discard_card",
+            "effect": "multi_discard_to_hand:non_rulebox_or_basic_energy",
+            "remaining": min(3, len(valid)),
+            "max_count": 3,
+            "title": "🌊 수련의 보답: 트래쉬에서 패로 가져올 일반 포켓몬·기본 에너지 선택 (최대 3장)",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "수련의 보답 선택"
+
+    if en_name == "Energy Recycler":
+        valid = [
+            c for c in p.discard
+            if CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic"
+        ]
+        if not valid:
+            return False, "트래쉬에 덱으로 되돌릴 기본 에너지가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        opts = game._dedup_card_options(valid)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_discard_card",
+            "effect": "multi_discard_to_deck:basic_energy",
+            "remaining": min(5, len(valid)),
+            "max_count": 5,
+            "title": "♻️ 에너지 리사이클: 트래쉬에서 덱으로 되돌릴 기본 에너지 선택 (최대 5장)",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "에너지 리사이클 선택"
+
+    if en_name == "Energy Switch":
+        own_slots = ([("active", p.active)] if p.active else []) + [(f"bench:{i}", b) for i, b in enumerate(p.bench)]
+        donors = [
+            {
+                "target": tk,
+                "name": sl.card_def["name"],
+                "card_id": sl.card_id,
+                "damage": sl.damage,
+                "max_hp": sl.effective_max_hp(game, pid),
+            }
+            for tk, sl in own_slots
+            if any(CARDS[e["card_id"]].get("subtype") == "basic" for e in sl.attached_energies)
+        ]
+        if not donors or len(own_slots) < 2:
+            return False, "기본 에너지를 옮길 포켓몬과 받을 포켓몬이 모두 필요합니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "energy_switch_from",
+            "title": "⚡ 에너지 갈아 달기 (1/2): 기본 에너지를 떼어낼 내 포켓몬을 선택하세요",
+            "targets": donors,
+        })
+        return True, "에너지 갈아 달기: 출발 포켓몬 선택"
+
+    if en_name == "Pokégear 3.0":
+        if not p.deck:
+            return False, "덱에 남은 카드가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        top7 = p.deck[:7]
+        opts = game._dedup_card_options(
+            top7,
+            lambda cd: cd["category"] == "trainer" and cd.get("subtype") == "supporter",
+        )
+        if not opts:
+            game.rng.shuffle(p.deck)
+            game._log(f"📱 {p.name} 님이 [포켓기어 3.0]으로 덱 위 7장을 확인했지만 서포터가 없었습니다.", "trainer")
+            return True, "서포터 없음"
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_card",
+            "effect": "topn_search:7",
+            "title": "📱 포켓기어 3.0: 덱 위 7장 중 패로 가져올 서포터 1장을 선택하세요 (0장 가능)",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "포켓기어 3.0 선택"
+
+    if en_name == "Brilliant Blender":
+        if not p.deck:
+            return False, "덱에 남은 카드가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        opts = game._dedup_card_options(p.deck)
+        for step_i in range(min(5, len(p.deck))):
+            game.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": "deck_to_discard",
+                "title": f"🌀 퍼펙트믹서 ({step_i + 1}/5): 덱에서 트래쉬할 카드를 선택하세요 (넘기기 가능)",
+                "options": opts,
+                "allow_skip": True,
+            })
+        return True, "퍼펙트믹서 선택"
+
+    if en_name == "Energy Search Pro":
+        basics = [
+            c for c in p.deck
+            if CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic"
+        ]
+        if not basics:
+            return False, "덱에 기본 에너지가 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        by_type = {}
+        for c in basics:
+            et = CARDS[c["card_id"]].get("energy_type")
+            if et not in by_type:
+                by_type[et] = c
+        picked = list(by_type.values())
+        picked_uids = {c["uid"] for c in picked}
+        p.deck = [c for c in p.deck if c["uid"] not in picked_uids]
+        p.hand.extend(picked)
+        game.rng.shuffle(p.deck)
+        game._log(f"⚡ {p.name} 님이 [에너지 전송 PRO]로 서로 다른 타입의 기본 에너지 {len(picked)}장을 패로 가져왔습니다!", "trainer")
+        return True, f"기본 에너지 {len(picked)}장 획득!"
+
+    if en_name == "Scoop Up Cyclone":
+        own_targets = game._list_own_targets(pid, damaged_only=False)
+        if not own_targets:
+            return False, "패로 되돌릴 포켓몬이 없습니다."
+        if len(own_targets) == 1 and not p.bench:
+            return False, "필드에 포켓몬이 1마리뿐이어서 회수할 수 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "scoop_up_cyclone",
+            "title": "🌪️ 포켓몬 회수 사이클론: 모든 카드와 함께 패로 되돌릴 내 포켓몬 선택",
+            "targets": own_targets,
+        })
+        return True, "회수 대상 선택"
+
+    if en_name == "Scramble Switch":
+        if not p.active or not p.bench:
+            return False, "교체할 배틀 포켓몬과 벤치 포켓몬이 필요합니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        targets = [
+            {
+                "target": f"bench:{i}",
+                "name": b.card_def["name"],
+                "card_id": b.card_id,
+                "damage": b.damage,
+                "max_hp": b.effective_max_hp(game, pid),
+            }
+            for i, b in enumerate(p.bench)
+        ]
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "scramble_switch",
+            "title": "🔀 스크램블 스위치: 교체 후 에너지를 옮겨 받을 내 벤치 포켓몬 선택",
+            "targets": targets,
+        })
+        return True, "스크램블 스위치 선택"
+
+    if en_name == "Poké Vital A":
+        damaged = game._list_own_targets(pid, damaged_only=True)
+        if not damaged:
+            return False, "데미지를 입은 내 포켓몬이 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "generic_heal:150:none",
+            "title": "💊 포켓바이탈A (ACE SPEC): HP 150을 회복할 내 포켓몬 선택",
+            "targets": damaged,
+        })
+        return True, "포켓바이탈A 대상 선택"
+
+    if en_name == "Dangerous Laser":
+        if not opp.active:
+            return False, "상대 배틀 포켓몬이 없습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        if not opp.active.is_immune_to_status(game):
+            opp.active.apply_status("burned")
+            opp.active.apply_status("confused")
+            game._log(f"🔴 {p.name} 님이 [데인저러스광선] 사용! 상대 [{opp.active.card_def['name']}]을(를) 화상과 혼란으로 만들었습니다!", "trainer")
+        else:
+            game._log(f"🔴 {p.name} 님이 [데인저러스광선]을 사용했지만 상대 포켓몬은 특수 상태 면역입니다.", "trainer")
+        return True, "데인저러스광선 발동!"
+
+    if en_name == "Treasure Tracker":
+        opts = game._dedup_card_options(p.deck, lambda cd: cd["category"] == "trainer" and cd.get("subtype") == "tool")
+        game._consume_trainer_card(pid, card_inst, cdef)
+        if not opts:
+            game.rng.shuffle(p.deck)
+            return True, "덱에 도구 없음"
+        for i in range(5):
+            game.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": "deck_search_any",
+                "title": f"🧭 트레저트래커 ({i + 1}/5): 패로 가져올 포켓몬의 도구 선택",
+                "options": opts,
+                "allow_skip": True,
+            })
+        return True, "트레저트래커 선택"
+
+    if en_name == "Hyper Aroma":
+        opts = game._dedup_card_options(p.deck, lambda cd: cd["category"] == "pokemon" and cd.get("stage") == "stage1")
+        game._consume_trainer_card(pid, card_inst, cdef)
+        if not opts:
+            game.rng.shuffle(p.deck)
+            return True, "덱에 1진화 포켓몬 없음"
+        for i in range(3):
+            game.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": "deck_search_pokemon",
+                "title": f"🌸 하이퍼 아로마 ({i + 1}/3): 패로 가져올 1진화 포켓몬 선택",
+                "options": opts,
+                "allow_skip": True,
+            })
+        return True, "하이퍼 아로마 선택"
+
+    if en_name == "Lacey":
+        game._consume_trainer_card(pid, card_inst, cdef)
+        p.deck.extend(p.hand)
+        p.hand = []
+        game.rng.shuffle(p.deck)
+        draw_n = 8 if game.remaining_prizes_count(1 - pid) <= 3 else 4
+        drawn = game._draw_cards(pid, draw_n)
+        game._log(f"🎀 {p.name} 님이 [타로] 사용! 패를 덱에 섞고 {drawn}장 뽑았습니다!", "trainer")
+        return True, f"타로 {drawn}장 드로우!"
+
+    if en_name == "Brock's Scouting":
+        opts = game._dedup_card_options(p.deck, lambda cd: cd["category"] == "pokemon")
+        game._consume_trainer_card(pid, card_inst, cdef)
+        if not opts:
+            game.rng.shuffle(p.deck)
+            return True, "덱에 포켓몬 없음"
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_card",
+            "effect": "brocks_scouting_1",
+            "title": "🪨 웅의 스카우트: 기본 포켓몬(최대 2장) 또는 진화 포켓몬(1장) 선택",
+            "options": opts,
+            "allow_skip": True,
+        })
+        return True, "웅의 스카우트 선택"
+
+    if en_name == "Cyrano":
+        opts = game._dedup_card_options(p.deck, lambda cd: cd["category"] == "pokemon" and cd.get("is_ex"))
+        game._consume_trainer_card(pid, card_inst, cdef)
+        if not opts:
+            game.rng.shuffle(p.deck)
+            return True, "덱에 포켓몬 ex 없음"
+        for i in range(3):
+            game.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": "deck_search_pokemon",
+                "title": f"🎩 시아노 ({i + 1}/3): 패로 가져올 포켓몬 ex 선택",
+                "options": opts,
+                "allow_skip": True,
+            })
+        return True, "시아노 선택"
+
+    if en_name == "Iris's Fighting Spirit":
+        others = [c for c in p.hand if c["uid"] != card_inst["uid"]]
+        if not others:
+            return False, "아이리스의 투지는 패에서 다른 카드 1장을 트래쉬해야 사용할 수 있습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "discard_hand_cards",
+            "effect": "iris_draw6",
+            "count": 1,
+            "title": "🐉 아이리스의 투지: 트래쉬할 패 1장을 선택하세요 (그 뒤 패가 6장이 되도록 드로우)",
+            "options": [{"uid": c["uid"], "card_id": c["card_id"], "name": CARDS[c["card_id"]]["name"]} for c in others],
+        })
+        return True, "아이리스의 투지 트래쉬 선택"
+
+    if en_name == "Janine's Secret Art":
+        dark_slots = [
+            (tk, sl)
+            for tk, sl in ([("active", p.active)] if p.active else []) + [(f"bench:{i}", b) for i, b in enumerate(p.bench)]
+            if sl.card_def.get("type") == "Darkness"
+        ]
+        dark_e = [c for c in p.deck if c["card_id"] == "energy-darkness"]
+        if not dark_slots or not dark_e:
+            return False, "필드의 악 포켓몬과 덱의 기본 악 에너지가 필요합니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        attached = 0
+        for tk, sl in dark_slots[:2]:
+            ec = next((c for c in p.deck if c["card_id"] == "energy-darkness"), None)
+            if not ec:
+                break
+            p.deck = [c for c in p.deck if c["uid"] != ec["uid"]]
+            sl.attached_energies.append(ec)
+            attached += 1
+            if tk == "active" and not sl.is_immune_to_status(game):
+                sl.apply_status("poisoned")
+        game.rng.shuffle(p.deck)
+        game._log(f"🥷 {p.name} 님이 [안주의 비술]로 악 포켓몬 {attached}마리에게 기본 악 에너지를 붙였습니다!", "trainer")
+        return True, f"안주의 비술 ({attached}장 가속)"
+
+    if en_name == "Misty's Vitality":
+        water_e = [c for c in p.deck if c["card_id"] == "energy-water"]
+        own_targets = game._list_own_targets(pid, damaged_only=False)
+        if not water_e or not own_targets:
+            return False, "덱의 기본 물 에너지와 대상 포켓몬이 필요합니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_own_pokemon",
+            "effect": "mistys_vitality_target",
+            "title": "💧 이슬의 활력: 덱에서 기본 물 에너지를 최대 4장 붙일 내 포켓몬 선택",
+            "targets": own_targets,
+        })
+        return True, "이슬의 활력 대상 선택"
+
+    if en_name == "Perrin":
+        pkm_hand = [c for c in p.hand if c["uid"] != card_inst["uid"] and CARDS[c["card_id"]]["category"] == "pokemon"]
+        if not pkm_hand:
+            return False, "세류는 패에 덱으로 되돌릴 포켓몬 카드가 있어야 사용할 수 있습니다."
+        game._consume_trainer_card(pid, card_inst, cdef)
+        game.pending_prompts.append({
+            "pid": pid,
+            "type": "discard_hand_cards",
+            "effect": "perrin_swap",
+            "count": min(2, len(pkm_hand)),
+            "title": f"📷 세류: 덱으로 되돌릴 패의 포켓몬 {min(2, len(pkm_hand))}장을 선택하세요 (그 장수만큼 덱에서 포켓몬 서치)",
+            "options": [{"uid": c["uid"], "card_id": c["card_id"], "name": CARDS[c["card_id"]]["name"]} for c in pkm_hand],
+        })
+        return True, "세류 포켓몬 선택"
+
     if en_name == "Crispin":
         opts = game._dedup_card_options(
             p.deck,

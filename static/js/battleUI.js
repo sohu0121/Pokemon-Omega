@@ -326,7 +326,11 @@ export class BattleUI {
       if (state.turn_number <= 2) {
         return { allowed: false, reason: "양 플레이어의 첫 번째 차례에는 포켓몬을 진화시킬 수 없습니다." };
       }
-      const forestActive = Boolean(state.stadium && this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality");
+      const forestActive = Boolean(
+        state.stadium &&
+          (state.stadium.en_name === "Forest of Vitality" ||
+            this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality")
+      );
       const canEvoSlot = (sl) =>
         sl.en_name === card.evolves_from &&
         (sl.entered_turn < state.turn_number || (forestActive && sl.type === "Grass" && card.type === "Grass"));
@@ -1194,7 +1198,11 @@ export class BattleUI {
     }
     if (card.category === "pokemon" && (card.stage === "stage1" || card.stage === "stage2")) {
       if (state.turn_number <= 2) return false;
-      const forestActive = Boolean(state.stadium && this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality");
+      const forestActive = Boolean(
+        state.stadium &&
+          (state.stadium.en_name === "Forest of Vitality" ||
+            this.cards[state.stadium.card_id]?.en_name === "Forest of Vitality")
+      );
       const allOwn = [...(state.me.active ? [state.me.active] : []), ...state.me.bench];
       return allOwn.some(
         (s) =>

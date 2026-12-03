@@ -461,6 +461,10 @@ class TCGGame:
         cdef = slot.card_def
         tdef = slot.active_tool_def(self)
 
+        # Nighttime Mine (Stadium): Tera Pokémon attacks cost 1 more Colorless
+        if self.active_stadium_en_name() == "Nighttime Mine" and cdef.get("is_tera"):
+            cost.append("Colorless")
+
         # Blood Moon (Bloodmoon Ursaluna ex): 1 less Colorless per Prize opponent has taken!
         if atk.get("en_name") == "Blood Moon":
             opp_taken = self.players[1 - pid].prizes_taken
@@ -863,12 +867,16 @@ class TCGGame:
             p.hand = [c for c in p.hand if c["uid"] != uid]
             new_slot = PokemonSlot(card_inst, entered_turn=self.turn_number)
             p.bench.append(new_slot)
+            if self.active_stadium_en_name() == "Risky Ruins" and cdef.get("type") != "Darkness":
+                new_slot.damage += 20
+                self._log(f"🏟️ [위험한 폐허] 효과! 벤치에 나온 [{cdef['name']}]에게 데미지 카운터 2개(20)가 올려집니다.", "trainer")
             self._log(f"🐾 {p.name} → 벤치에 [{cdef['name']}] 배치!", "action", {
                 "type": "bench_play",
                 "pid": pid,
                 "card_id": cdef["id"],
             })
             trigger_on_bench_ability(self, pid, new_slot)
+            self._check_and_process_kos()
             return True, "벤치 배치 완료"
 
         if atype == "attach_energy":
@@ -1190,6 +1198,25 @@ class TCGGame:
             p.hand.extend(lights)
             self._log(f"🏟️ [볼 진] 효과! 트래쉬에서 기본 번개 에너지 {len(lights)}장을 패로 가져왔습니다.", "trainer")
             return True, "번개 에너지 회수!"
+
+        if st_en == "Mystery Garden":
+            hand_e = [c for c in p.hand if CARDS[c["card_id"]]["category"] == "energy"]
+            psychic_cnt = sum(
+                1 for s in ([p.active] if p.active else []) + list(p.bench)
+                if s.card_def.get("type") == "Psychic"
+            )
+            if not hand_e:
+                return False, "미스터리 가든은 패에서 에너지 1장을 트래쉬해야 사용할 수 있습니다."
+            if psychic_cnt <= 0:
+                return False, "내 필드에 초 포켓몬이 없습니다."
+            self.stadium["used_turn"][pid] = self.turn_number
+            ec = hand_e[0]
+            p.hand = [c for c in p.hand if c["uid"] != ec["uid"]]
+            p.discard.append(ec)
+            need = max(0, psychic_cnt - len(p.hand))
+            drawn = self._draw_cards(pid, need) if need > 0 else 0
+            self._log(f"🏟️ [미스터리 가든]! 에너지 1장 트래쉬 후 패가 {psychic_cnt}장이 되도록 {drawn}장 뽑았습니다.", "trainer")
+            return True, f"미스터리 가든 ({drawn}장 드로우)"
 
         if "once during each player's turn" in en_text:
             if "search" in en_text and p.deck:
@@ -1813,6 +1840,64 @@ class TCGGame:
                     f"💚 [민진의 헤아림]! [{slot.card_def['name']}]의 HP를 {healed} 모두 회복하고 붙어 있던 에너지 {len(returned_energies)}장을 패로 되돌렸습니다!",
                     "trainer",
                 )
+            elif eff == "scoop_up_cyclone":
+                all_back = slot.all_cards_for_discard()
+                p.hand.extend(all_back)
+                if target == "active":
+                    p.active = None
+                    if p.bench:
+                        self.pending_prompts.insert(0, {
+                            "pid": pid,
+                            "type": "promote_active",
+                            "effect": "promote_active",
+                            "title": "🌪️ 포켓몬 회수 사이클론: 새로 배틀필드에 내보낼 벤치 포켓몬 선택",
+                            "targets": [
+                                {"target": f"bench:{i}", "name": b.card_def["name"], "card_id": b.card_id, "damage": b.damage, "max_hp": b.effective_max_hp(self, pid)}
+                                for i, b in enumerate(p.bench)
+                            ],
+                        })
+                elif target.startswith("bench:"):
+                    p.bench.pop(int(target.split(":")[1]))
+                self._log(f"🌪️ [포켓몬 회수 사이클론]! [{slot.card_def['name']}]과(와) 붙어 있던 모든 카드({len(all_back)}장)를 패로 되돌렸습니다!", "trainer")
+            elif eff == "scramble_switch":
+                idx = int(target.split(":")[1])
+                old_active = p.active
+                if old_active:
+                    old_active.clear_combat_effects()
+                new_active = p.bench[idx]
+                moved_e = list(old_active.attached_energies) if old_active else []
+                if old_active:
+                    old_active.attached_energies = []
+                new_active.attached_energies.extend(moved_e)
+                p.active = new_active
+                if old_active:
+                    p.bench[idx] = old_active
+                else:
+                    p.bench.pop(idx)
+                self._log(f"🔀 [스크램블 스위치]! [{new_active.card_def['name']}] 교체 출전 및 에너지 {len(moved_e)}장 이동!", "trainer")
+            elif eff == "energy_switch_from":
+                e_idx = next((i for i, e in enumerate(slot.attached_energies) if CARDS[e["card_id"]].get("subtype") == "basic"), None)
+                if e_idx is not None:
+                    ec = slot.attached_energies.pop(e_idx)
+                    dests = [t for t in self._list_own_targets(pid, damaged_only=False) if t["target"] != target]
+                    if dests:
+                        self.pending_prompts.insert(0, {
+                            "pid": pid,
+                            "type": "choose_own_pokemon",
+                            "effect": "attach_specific_card",
+                            "card_inst": ec,
+                            "title": f"⚡ 에너지 갈아 달기 (2/2): [{CARDS[ec['card_id']]['name']}]을(를) 옮겨 붙일 내 포켓몬 선택",
+                            "targets": dests,
+                        })
+                    else:
+                        slot.attached_energies.append(ec)
+            elif eff == "mistys_vitality_target":
+                waters = [c for c in p.deck if c["card_id"] == "energy-water"][:4]
+                w_uids = {c["uid"] for c in waters}
+                p.deck = [c for c in p.deck if c["uid"] not in w_uids]
+                slot.attached_energies.extend(waters)
+                self.rng.shuffle(p.deck)
+                self._log(f"💧 [이슬의 활력]! [{slot.card_def['name']}]에게 덱에서 기본 물 에너지 {len(waters)}장을 붙였습니다!", "trainer")
             elif eff.startswith("generic_heal:"):
                 parts = eff.split(":")
                 amt = int(parts[1])
@@ -1934,17 +2019,88 @@ class TCGGame:
             elif eff == "zoroark_trade_draw2":
                 drawn = self._draw_cards(pid, 2)
                 self._log(f"🦊 [거래] 특성 발동! 1장 트래쉬 후 {drawn}장 뽑았습니다.", "ability")
+            elif eff == "iris_draw6":
+                need = max(0, 6 - len(p.hand))
+                drawn = self._draw_cards(pid, need) if need > 0 else 0
+                self._log(f"🐉 [아이리스의 투지]! 1장 트래쉬 후 패가 6장이 되도록 {drawn}장 뽑았습니다.", "trainer")
+            elif eff == "perrin_swap":
+                # Move chosen Pokémon from discard back to deck (Perrin returns to deck, not discard!)
+                disc_uids = {c["uid"] for c in disc}
+                p.discard = [c for c in p.discard if c["uid"] not in disc_uids]
+                p.deck.extend(disc)
+                self.rng.shuffle(p.deck)
+                opts = self._dedup_card_options(p.deck, lambda cd: cd["category"] == "pokemon")
+                for i in range(len(disc)):
+                    if opts:
+                        self.pending_prompts.append({
+                            "pid": pid,
+                            "type": "choose_card",
+                            "effect": "deck_search_pokemon",
+                            "title": f"📷 세류 ({i + 1}/{len(disc)}): 덱에서 패로 가져올 포켓몬 선택",
+                            "options": opts,
+                            "allow_skip": True,
+                        })
             return True, "트래쉬 완료"
 
         if ptype == "choose_discard_card":
             cid = action.get("card_id")
+            if cid == "skip" and prompt.get("allow_skip"):
+                self.pending_prompts.pop(0)
+                if eff.startswith("multi_discard_to_deck:"):
+                    self.rng.shuffle(p.deck)
+                return True, "선택 종료"
             found = next((c for c in reversed(p.discard) if c["card_id"] == cid), None)
             if not found:
                 return False, "트래쉬에서 카드를 찾을 수 없습니다."
             p.discard = [c for c in p.discard if c["uid"] != found["uid"]]
-            p.hand.append(found)
             self.pending_prompts.pop(0)
+
+            if eff.startswith("multi_discard_to_deck:"):
+                p.deck.append(found)
+                self._log(f"♻️ 트래쉬에서 [{CARDS[cid]['name']}]을(를) 덱으로 되돌렸습니다.", "trainer")
+                rem = int(prompt.get("remaining", 1)) - 1
+                next_pool = [c for c in p.discard if CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic"]
+                if rem > 0 and next_pool:
+                    self.pending_prompts.insert(0, {
+                        "pid": pid,
+                        "type": "choose_discard_card",
+                        "effect": eff,
+                        "remaining": rem,
+                        "title": f"♻️ 에너지 리사이클: 덱으로 되돌릴 기본 에너지 선택 (남은 선택 {rem}장)",
+                        "options": self._dedup_card_options(next_pool),
+                        "allow_skip": True,
+                    })
+                else:
+                    self.rng.shuffle(p.deck)
+                return True, "덱 복귀 완료"
+
+            p.hand.append(found)
             self._log(f"🛏️ 트래쉬에서 [{CARDS[cid]['name']}]을(를) 패로 회수했습니다.", "trainer")
+            if eff.startswith("multi_discard_to_hand:"):
+                mode = eff.split(":", 1)[1]
+                rem = int(prompt.get("remaining", 1)) - 1
+                if mode == "pkm_or_basic_energy":
+                    next_pool = [
+                        c for c in p.discard
+                        if CARDS[c["card_id"]]["category"] == "pokemon"
+                        or (CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic")
+                    ]
+                else:
+                    next_pool = [
+                        c for c in p.discard
+                        if (CARDS[c["card_id"]]["category"] == "pokemon" and not CARDS[c["card_id"]].get("is_ex") and not CARDS[c["card_id"]].get("is_mega"))
+                        or (CARDS[c["card_id"]]["category"] == "energy" and CARDS[c["card_id"]].get("subtype") == "basic")
+                    ]
+                if rem > 0 and next_pool:
+                    self.pending_prompts.insert(0, {
+                        "pid": pid,
+                        "type": "choose_discard_card",
+                        "effect": eff,
+                        "remaining": rem,
+                        "title": f"🎣 트래쉬 회수 계속 (남은 선택 최대 {rem}장 · 넘기기 가능)",
+                        "options": self._dedup_card_options(next_pool),
+                        "allow_skip": True,
+                    })
             return True, "회수 완료"
 
         if ptype == "choose_field_energies":
@@ -1996,6 +2152,42 @@ class TCGGame:
             valid_ids = {o["card_id"] for o in prompt["options"]}
             if chosen_cid not in valid_ids:
                 return False, "목록에 있는 카드를 선택하세요."
+
+            if eff == "deck_to_discard":
+                found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if found:
+                    p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                    p.discard.append(found)
+                    self._log(f"🌀 덱에서 [{CARDS[chosen_cid]['name']}]을(를) 트래쉬했습니다.", "trainer")
+                self.rng.shuffle(p.deck)
+                self._sync_deck_search_prompts(pid)
+                return True, "덱 트래쉬 완료"
+
+            if eff == "brocks_scouting_1":
+                found = next((c for c in p.deck if c["card_id"] == chosen_cid), None)
+                self.pending_prompts.pop(0)
+                if found:
+                    p.deck = [c for c in p.deck if c["uid"] != found["uid"]]
+                    p.hand.append(found)
+                    self._log(f"🪨 [웅의 스카우트]로 [{CARDS[chosen_cid]['name']}]을(를) 패로 가져왔습니다.", "trainer")
+                    if CARDS[chosen_cid].get("stage") == "basic":
+                        opts2 = self._dedup_card_options(
+                            p.deck,
+                            lambda cd: cd["category"] == "pokemon" and cd.get("stage") == "basic",
+                        )
+                        if opts2:
+                            self.pending_prompts.insert(0, {
+                                "pid": pid,
+                                "type": "choose_card",
+                                "effect": "deck_search_pokemon",
+                                "title": "🪨 웅의 스카우트 (2/2): 추가로 패로 가져올 기본 포켓몬 1장 선택 (넘기기 가능)",
+                                "options": opts2,
+                                "allow_skip": True,
+                            })
+                            return True, "웅의 스카우트 2번째 기본 포켓몬 선택"
+                self.rng.shuffle(p.deck)
+                return True, "웅의 스카우트 완료"
 
             if eff.startswith("bug_catching_set:"):
                 step_num = int(eff.split(":")[1])
@@ -2256,6 +2448,7 @@ class TCGGame:
             stadium_info = {
                 "uid": st_c["uid"],
                 "card_id": st_c["card_id"],
+                "en_name": CARDS[st_c["card_id"]]["en_name"],
                 "owner_pid": self.stadium["owner_pid"],
                 "used_by_me": self.stadium["used_turn"].get(viewer_pid) == self.turn_number,
             }

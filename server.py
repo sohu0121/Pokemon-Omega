@@ -176,6 +176,61 @@ class GameRoom:
         self.decks: List[List[str]] = [[], []]
         self.game: Optional[TCGGame] = None
         self.ai_task: Optional[asyncio.Task] = None
+        self.action_trace: List[dict] = []
+
+
+BATTLE_LOG_ARCHIVE: List[dict] = []
+MAX_ARCHIVED_BATTLES = 30
+
+
+def _record_room_action(room: GameRoom, pid: int, action: dict, ok: bool, msg: str) -> None:
+    turn = room.game.turn_number if room.game else 0
+    phase = room.game.phase if room.game else ""
+    st = room.game.active_stadium_en_name() if room.game else None
+    entry = {
+        "ts": round(time.time(), 2),
+        "turn": turn,
+        "phase": phase,
+        "pid": pid,
+        "player": room.names[pid] if 0 <= pid < 2 else str(pid),
+        "stadium": st,
+        "action": action,
+        "ok": ok,
+        "msg": msg,
+    }
+    room.action_trace.append(entry)
+    if len(room.action_trace) > 300:
+        room.action_trace = room.action_trace[-300:]
+
+
+def _archive_room_snapshot(room: GameRoom) -> dict:
+    errors = [e for e in room.action_trace if not e["ok"]]
+    return {
+        "room_id": room.room_id,
+        "mode": room.mode,
+        "created_at": room.created_at,
+        "players": list(room.names),
+        "phase": room.game.phase if room.game else "none",
+        "turn_number": room.game.turn_number if room.game else 0,
+        "winner": room.game.winner if room.game else None,
+        "win_reason": room.game.win_reason if room.game else "",
+        "total_actions": len(room.action_trace),
+        "error_count": len(errors),
+        "errors": errors[-25:],
+        "recent_actions": room.action_trace[-60:],
+        "logs": (room.game.logs[-45:] if room.game else []),
+    }
+
+
+def _save_to_archive(room: GameRoom) -> None:
+    snap = _archive_room_snapshot(room)
+    for i, old in enumerate(BATTLE_LOG_ARCHIVE):
+        if old["room_id"] == room.room_id:
+            BATTLE_LOG_ARCHIVE[i] = snap
+            return
+    BATTLE_LOG_ARCHIVE.append(snap)
+    if len(BATTLE_LOG_ARCHIVE) > MAX_ARCHIVED_BATTLES:
+        del BATTLE_LOG_ARCHIVE[:-MAX_ARCHIVED_BATTLES]
 
 
 class GameHub:
@@ -478,6 +533,8 @@ class GameHub:
 
             action = data.get("action") or {}
             ok, msg = room.game.handle_action(pid, action)
+            _record_room_action(room, pid, action, ok, msg)
+            _save_to_archive(room)
             if not ok:
                 await conn.send_json({"type": "action_error", "message": msg})
                 return
@@ -635,7 +692,8 @@ async def send_http_response(
         f"HTTP/1.1 {status}",
         f"Content-Type: {content_type}",
         f"Content-Length: {len(body)}",
-        "Cache-Control: no-cache",
+        "Cache-Control: no-store, no-cache, must-revalidate",
+        "Pragma: no-cache",
         "Connection: close",
     ]
     if extra_headers:
@@ -735,6 +793,33 @@ async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.Stream
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", payload)
         return
 
+    if method == "GET" and path == "/api/battle-logs":
+        qs = parse_qs(parsed.query)
+        room_filter = (qs.get("room", [""])[0]).strip().upper()
+        active_snaps = [_archive_room_snapshot(r) for r in HUB.rooms.values()]
+        seen_ids = {s["room_id"] for s in active_snaps}
+        all_snaps = active_snaps + [s for s in reversed(BATTLE_LOG_ARCHIVE) if s["room_id"] not in seen_ids]
+        if room_filter:
+            matched = [s for s in all_snaps if s["room_id"].upper() == room_filter]
+            body = json.dumps({"version": APP_VERSION, "room": matched[0] if matched else None}, ensure_ascii=False).encode("utf-8")
+        else:
+            summaries = [
+                {
+                    "room_id": s["room_id"],
+                    "mode": s["mode"],
+                    "players": s["players"],
+                    "phase": s["phase"],
+                    "turn_number": s["turn_number"],
+                    "total_actions": s["total_actions"],
+                    "error_count": s["error_count"],
+                    "errors": s["errors"][-10:],
+                }
+                for s in all_snaps[:20]
+            ]
+            body = json.dumps({"version": APP_VERSION, "battles": summaries}, ensure_ascii=False).encode("utf-8")
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", body)
+        return
+
     if method == "POST" and path == "/api/admin/hot-reload":
         expected_token = os.environ.get("ADMIN_RELOAD_TOKEN", "").strip()
         qs = parse_qs(parsed.query)
@@ -787,6 +872,18 @@ async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.Stream
         return
 
     body = target_file.read_bytes()
+    # Automatic version cache-busting for index.html and ES module JS imports so players ALWAYS get fresh code!
+    if rel_path == "index.html":
+        txt = body.decode("utf-8")
+        txt = txt.replace('href="/css/styles.css"', f'href="/css/styles.css?v={APP_VERSION}"')
+        txt = txt.replace('src="/js/app.js"', f'src="/js/app.js?v={APP_VERSION}"')
+        body = txt.encode("utf-8")
+    elif rel_path.startswith("js/") and rel_path.endswith(".js"):
+        txt = body.decode("utf-8")
+        for mod_name in ("battleUI.js", "cardRenderer.js", "deckBuilder.js", "sound.js"):
+            txt = txt.replace(f'from "./{mod_name}"', f'from "./{mod_name}?v={APP_VERSION}"')
+        body = txt.encode("utf-8")
+
     await send_http_response(writer, "200 OK", get_mime_type(target_file), b"" if method == "HEAD" else body)
 
 

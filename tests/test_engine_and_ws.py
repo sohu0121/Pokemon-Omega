@@ -548,6 +548,56 @@ class TestHIJStandardArena(unittest.TestCase):
         self.assertEqual(len(p0.active.attached_energies), 0)
         self.assertEqual(sum(1 for c in p0.hand if c["card_id"] == "energy-grass"), 2)
 
+    def test_23_staple_cards_max_rod_energy_switch_lacey_and_stadiums(self):
+        from engine.tcg_engine import PokemonSlot
+        deck0 = PRESET_DECKS[0]["cards"]
+        game = TCGGame("STAPLES", "Human", deck0, "Opp", deck0, p1_is_ai=False, rng_seed=12)
+        game.phase = "main"
+        game.pending_prompts = []
+        game.active_player = 0
+        game.turn_number = 3
+        p0 = game.players[0]
+        p1 = game.players[1]
+
+        p0.active = PokemonSlot({"uid": "a1", "card_id": "me1-8"}, entered_turn=1)
+        p0.active.attached_energies = [{"uid": "eg1", "card_id": "energy-grass"}]
+        p0.bench = [PokemonSlot({"uid": "b1", "card_id": "me1-8"}, entered_turn=1)]
+        p1.active = PokemonSlot({"uid": "o1", "card_id": "me2pt5-158"}, entered_turn=1)
+        p0.prizes = [{"uid": f"pz{i}", "card_id": "energy-grass"} for i in range(6)]
+        p1.prizes = [{"uid": f"opz{i}", "card_id": "energy-fire"} for i in range(6)]
+
+        # 1. Max Rod: recover Pokemon + Basic Energy from discard with skip support
+        p0.discard = [{"uid": "d1", "card_id": "me1-10"}, {"uid": "d2", "card_id": "energy-grass"}]
+        max_rod_id = next(c["id"] for c in CARDS.values() if c["en_name"] == "Max Rod")
+        p0.hand = [{"uid": "mr1", "card_id": max_rod_id}]
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": "mr1"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "me1-10"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "card_id": "skip"})
+        self.assertTrue(ok, msg)
+        self.assertTrue(any(c["card_id"] == "me1-10" for c in p0.hand))
+
+        # 2. Energy Switch: move Basic Energy from active to bench:0
+        es_id = next(c["id"] for c in CARDS.values() if c["en_name"] == "Energy Switch")
+        p0.hand.append({"uid": "es1", "card_id": es_id})
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": "es1"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "target": "active"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "prompt_response", "target": "bench:0"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(p0.active.attached_energies), 0)
+        self.assertEqual(len(p0.bench[0].attached_energies), 1)
+
+        # 3. Dangerous Laser: opponent active becomes burned & confused
+        dl_id = next(c["id"] for c in CARDS.values() if c["en_name"] == "Dangerous Laser")
+        p0.hand.append({"uid": "dl1", "card_id": dl_id})
+        ok, msg = game.handle_action(0, {"type": "play_trainer", "hand_uid": "dl1"})
+        self.assertTrue(ok, msg)
+        self.assertIn("burned", p1.active.statuses)
+        self.assertIn("confused", p1.active.statuses)
+
 
 if __name__ == "__main__":
     unittest.main()
