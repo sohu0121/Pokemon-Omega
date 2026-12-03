@@ -77,11 +77,20 @@ export function renderCostIcons(costList = []) {
     .join("");
 }
 
-export function effectiveEnergyProvidesClient(slot, eInst, catalogCards) {
+export function effectiveEnergyProvidesClient(slot, eInst, catalogCards, state = null) {
   const edef = catalogCards[eInst.card_id];
   if (!edef) return ["Colorless"];
   const enName = edef.en_name;
-  if (edef.subtype === "basic") return edef.provides || ["Colorless"];
+  if (edef.subtype === "basic") {
+    if (eInst.card_id === "energy-grass" && state?.me) {
+      const ownSlots = [...(state.me.active ? [state.me.active] : []), ...(state.me.bench || [])];
+      const hasWildGrowth = ownSlots.some((s) =>
+        (catalogCards[s.card_id]?.abilities || []).some((ab) => ab.en_name === "Wild Growth")
+      );
+      if (hasWildGrowth) return ["Grass", "Grass"];
+    }
+    return edef.provides || ["Colorless"];
+  }
   if (enName === "Neo Upper Energy") return slot.stage === "stage2" ? ["Any", "Any"] : ["Colorless"];
   if (enName === "Luminous Energy") {
     const others = (slot.attached_energies || []).filter(
@@ -120,7 +129,7 @@ export function canPayAttackCostClient(slot, atk, state, catalogCards) {
 
   const pool = [];
   for (const e of slot.attached_energies || []) {
-    pool.push(...effectiveEnergyProvidesClient(slot, e, catalogCards));
+    pool.push(...effectiveEnergyProvidesClient(slot, e, catalogCards, state));
   }
 
   if (toolDef?.en_name === "Sparkling Crystal" && slot.is_tera && cost.length > 0) {

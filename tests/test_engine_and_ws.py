@@ -447,6 +447,51 @@ class TestHIJStandardArena(unittest.TestCase):
         ok, _ = game.handle_action(0, {"type": "use_ability", "source": "bench:0", "ability_index": 0})
         self.assertFalse(ok)
 
+    def test_meganium_forest_chain_evolution_and_wild_growth(self):
+        from engine.tcg_engine import PokemonSlot
+        deck0 = PRESET_DECKS[0]["cards"]
+        game = TCGGame("MEGA_G", "Human", deck0, "Opp", deck0, p1_is_ai=False, rng_seed=3)
+        game.phase = "main"
+        game.pending_prompts = []
+        game.active_player = 0
+        game.turn_number = 3
+        p0 = game.players[0]
+        p1 = game.players[1]
+
+        p0.active = PokemonSlot({"uid": "mm1", "card_id": "me2pt5-10"}, entered_turn=1)  # Mega Meganium ex
+        p0.bench = [PokemonSlot({"uid": "ch1", "card_id": "me1-8"}, entered_turn=3)]     # Chikorita played THIS turn
+        p1.active = PokemonSlot({"uid": "opp1", "card_id": "me2pt5-22"}, entered_turn=1) # 360 HP defender
+        p0.prizes = [{"uid": f"pz{i}", "card_id": "energy-grass"} for i in range(6)]
+        p1.prizes = [{"uid": f"opz{i}", "card_id": "energy-fire"} for i in range(6)]
+
+        p0.hand = [
+            {"uid": "fv1", "card_id": "me1-117"},  # Forest of Vitality
+            {"uid": "by1", "card_id": "me1-9"},    # Bayleef
+            {"uid": "mg1", "card_id": "me1-10"},   # Meganium (Wild Growth)
+        ]
+
+        # Play Forest of Vitality, then chain-evolve Chikorita -> Bayleef -> Meganium in the SAME turn!
+        ok, msg = game.handle_action(0, {"type": "play_stadium", "hand_uid": "fv1"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "evolve", "hand_uid": "by1", "target": "bench:0"})
+        self.assertTrue(ok, msg)
+        ok, msg = game.handle_action(0, {"type": "evolve", "hand_uid": "mg1", "target": "bench:0"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(p0.bench[0].card_id, "me1-10")
+
+        # Wild Growth: 2 Basic Grass Energy on Mega Meganium ex should provide 4 Grass Energy!
+        p0.active.attached_energies = [
+            {"uid": "g1", "card_id": "energy-grass"},
+            {"uid": "g2", "card_id": "energy-grass"},
+        ]
+        self.assertEqual(game.effective_energy_provides(p0.active, p0.active.attached_energies[0]), ["Grass", "Grass"])
+        # Giant Bouquet costs 3 Colorless -> 2 Basic Grass (=4 Grass) easily pays it and deals 70 + 50*4 = 270!
+        gb = p0.active.get_usable_attacks(game)[0]
+        self.assertTrue(game.can_pay_attack(0, p0.active, gb))
+        ok, msg = game.handle_action(0, {"type": "attack", "attack_index": 0})
+        self.assertTrue(ok, msg)
+        self.assertEqual(p1.active.damage, 270)
+
 
 if __name__ == "__main__":
     unittest.main()

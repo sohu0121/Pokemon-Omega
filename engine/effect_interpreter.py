@@ -1185,8 +1185,8 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
         return 180, notes, ignore_wr
 
     if en_name == "Myriad Leaf Shower":
-        c_self = len(attacker.attached_energies)
-        c_opp = len(defender.attached_energies)
+        c_self = sum(len(game.effective_energy_provides(attacker, e)) for e in attacker.attached_energies)
+        c_opp = sum(len(game.effective_energy_provides(defender, e)) for e in defender.attached_energies)
         bonus = 30 * (c_self + c_opp)
         notes.append(f"양측 에너지 {c_self + c_opp}개 × 30 추가")
         return 30 + bonus, notes, ignore_wr
@@ -1292,6 +1292,26 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
         per = int(m_bench_cnt.group(1))
         val = per * len(p.bench)
         dmg = (dmg + val) if "more damage" in m_bench_cnt.group(0) else val
+
+    # Energy scaling (respects Wild Growth / double-providing energies!)
+    m_en_self = re.search(
+        r"(\d+) (?:more )?damage for each (grass|fire|water|lightning|psychic|fighting|darkness|metal)?\s*energy attached to this pokémon",
+        low,
+    )
+    if m_en_self:
+        per = int(m_en_self.group(1))
+        req_type = m_en_self.group(2).capitalize() if m_en_self.group(2) else None
+        cnt = 0
+        for e in attacker.attached_energies:
+            provs = game.effective_energy_provides(attacker, e)
+            if req_type:
+                cnt += sum(1 for pr in provs if pr == req_type or pr == "Any")
+            else:
+                cnt += len(provs)
+        val = per * cnt
+        dmg = (dmg + val) if "more damage" in m_en_self.group(0) else val
+        if cnt > 0:
+            notes.append(f"에너지 {cnt}개 × {per}")
 
     # 4. Energy discard costs in attack text
     if "discard all energy from this pokémon" in low:

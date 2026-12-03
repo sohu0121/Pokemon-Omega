@@ -403,10 +403,29 @@ class TCGGame:
     def has_mist_energy(self, slot: PokemonSlot) -> bool:
         return any(CARDS[e["card_id"]]["en_name"] == "Mist Energy" for e in slot.attached_energies)
 
+    def has_ability_in_play(self, pid: int, ability_en_name: str) -> bool:
+        p = self.players[pid]
+        slots = ([p.active] if p.active else []) + list(p.bench)
+        for sl in slots:
+            for ab in sl.card_def.get("abilities") or []:
+                if ab.get("en_name") == ability_en_name:
+                    return True
+        return False
+
+    def _slot_owner_pid(self, slot: PokemonSlot) -> Optional[int]:
+        for pid, p in enumerate(self.players):
+            if p.active is slot or slot in p.bench:
+                return pid
+        return None
+
     def effective_energy_provides(self, slot: PokemonSlot, e_inst: dict) -> List[str]:
         edef = CARDS[e_inst["card_id"]]
         en_name = edef["en_name"]
         if edef["subtype"] == "basic":
+            if e_inst["card_id"] == "energy-grass":
+                owner_pid = self._slot_owner_pid(slot)
+                if owner_pid is not None and self.has_ability_in_play(owner_pid, "Wild Growth"):
+                    return ["Grass", "Grass"]
             return list(edef.get("provides", ["Colorless"]))
 
         if en_name == "Neo Upper Energy":
