@@ -304,6 +304,9 @@ export class BattleUI {
     // 1. Setup Phase: Basic Pokémon -> Active or Bench
     if (state.phase === "setup") {
       if (state.me.setup_ready) return { allowed: false, reason: "이미 준비 완료 상태입니다." };
+      if (card.category === "pokemon" && (card.abilities || []).some((a) => a.en_name === "Explosiveness")) {
+        return { allowed: true, kind: "setup_basic", validSlots: new Set(["active"]), activeOnly: true };
+      }
       if (card.category !== "pokemon" || card.stage !== "basic") {
         return { allowed: false, reason: "오프닝 준비 단계에서는 기본 포켓몬만 배틀필드·벤치에 드래그해 배치할 수 있습니다." };
       }
@@ -343,6 +346,15 @@ export class BattleUI {
           valid.add(`bench:${idx}`);
         }
       });
+      const handBench =
+        (card.abilities || []).some((a) => a.en_name === "Emergency Rotation" || a.en_name === "Excited Dive") &&
+        state.me.bench.length < (state.me.max_bench || 5);
+      if (handBench && !valid.size) {
+        return { allowed: true, kind: "basic_bench", validSlots: new Set(["bench"]) };
+      }
+      if (handBench) {
+        return { allowed: true, kind: "evolve", validSlots: valid, benchAlso: true };
+      }
       if (!valid.size) {
         return {
           allowed: false,
@@ -447,6 +459,7 @@ export class BattleUI {
         document.getElementById("trainer-play-dropzone").classList.add("drop-valid-field");
         this._showFieldDropHint(`✨ 필드에 놓아 [${d.card.name}] 사용!`);
       } else if (kind === "attach_energy" || kind === "attach_tool" || kind === "evolve") {
+        if (d.dropPlan.benchAlso) document.getElementById("my-bench-row").classList.add("drop-valid");
         d.dropPlan.validSlots.forEach((slotKey) => {
           const el = document.querySelector(`[data-own-slot="${slotKey}"]`);
           if (el) el.classList.add("drop-valid");
@@ -481,6 +494,7 @@ export class BattleUI {
     if (kind === "setup_basic") {
       const act = els.find((el) => el.id === "my-active-slot");
       if (act) return act;
+      if (plan.activeOnly) return null;
       const bench = els.find((el) => el.id === "my-bench-row");
       if (bench) return bench;
       return null;
@@ -497,6 +511,7 @@ export class BattleUI {
           return slotNode;
         }
       }
+      if (plan.benchAlso) return els.find((el) => el.id === "my-bench-row") || null;
       return null;
     }
 
@@ -551,6 +566,9 @@ export class BattleUI {
     } else if (plan.kind === "attach_tool") {
       sfx.cardPlay();
       this.sendAction({ type: "attach_tool", hand_uid: d.handUid, target: hit.dataset.ownSlot });
+    } else if (plan.kind === "evolve" && hit.id === "my-bench-row") {
+      sfx.cardPlay();
+      this.sendAction({ type: "play_basic_bench", hand_uid: d.handUid });
     } else if (plan.kind === "evolve") {
       sfx.evolve();
       this.sendAction({ type: "evolve", hand_uid: d.handUid, target: hit.dataset.ownSlot });
@@ -1189,7 +1207,7 @@ export class BattleUI {
 
   _isHandCardPlayableHint(card, state) {
     if (state.phase === "setup" && !state.me.setup_ready) {
-      return card.category === "pokemon" && card.stage === "basic";
+      return card.category === "pokemon" && (card.stage === "basic" || (card.abilities || []).some((a) => a.en_name === "Explosiveness"));
     }
     if (!state.is_my_turn) return false;
     if (card.category === "energy") return !state.turn_flags.energy_attached;
@@ -1356,7 +1374,7 @@ export class BattleUI {
       d: Array.from(this.discardSelection),
       p: Array.from(this.prizeSelection),
       fe: Array.from(this.fieldEnergySelection),
-      opts: (prompt.options || []).map((o) => `${o.card_id}:${o.count || 1}`),
+      opts: (prompt.options || []).map((o) => `${o.card_id}:${o.count || 1}:${o.value ?? ""}:${o.label ?? ""}`),
       oth: (prompt.deck_other_cards || []).length,
       lang: getCardImageUrl(this.cards[prompt.options?.[0]?.card_id || prompt.targets?.[0]?.card_id], false),
     });
@@ -1555,6 +1573,32 @@ export class BattleUI {
           this.sendAction({ type: "prompt_response", card_id: "skip" });
         };
       }
+    }
+    // 6-A. Generic option choice (card effects: choose a Pokémon / card / mode)
+    else if (prompt.type === "choose_option") {
+      const opts = prompt.options || [];
+      subEl.textContent = "효과의 대상을 선택하세요.";
+      gridEl.innerHTML = opts
+        .map((o, i) => {
+          const c = o.card_id ? this.cards[o.card_id] : null;
+          if (c) {
+            return `<div style="cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;" data-opt-idx="${i}">
+              ${renderScanCardTileHTML(c, "", false, true)}
+              <div style="font-size:12px;text-align:center;">${escapeHtml(o.label || c.name)}</div>
+            </div>`;
+          }
+          const cls = o.value === "skip" || o.value === "end" || o.value === "no" ? "btn-outline" : "btn-primary";
+          return `<button class="btn ${cls}" style="grid-column:span 2;padding:12px;" data-opt-idx="${i}">${escapeHtml(o.label ?? String(o.value))}</button>`;
+        })
+        .join("");
+      gridEl.onclick = (e) => {
+        const item = e.target.closest("[data-opt-idx]");
+        if (!item) return;
+        const o = opts[Number(item.dataset.optIdx)];
+        if (!o) return;
+        sfx.cardPlay();
+        this.sendAction({ type: "prompt_response", value: o.value });
+      };
     }
     // 6-B. Choose Field Basic Energies to Discard (Raging Bolt ex - Bellowing Thunder)
     else if (prompt.type === "choose_field_energies") {

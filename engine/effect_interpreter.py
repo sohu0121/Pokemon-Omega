@@ -38,6 +38,12 @@ def execute_trainer_effect(game, pid: int, card_inst: dict, cdef: dict) -> Tuple
         game._log(f"🦴 {p.name} 님이 [{cdef['name']}]을(를) 기본 포켓몬으로 벤치에 내보냈습니다.", "trainer")
         return True, f"{cdef['name']} 배치 완료"
 
+    # --- Dedicated handlers for every other H/I/J Trainer (engine/trainer_ext.py) ---
+    from engine import trainer_ext
+    res = trainer_ext.execute(game, pid, card_inst, cdef)
+    if res is not None:
+        return res
+
     # --- Dedicated Staple Supporters ---
     if en_name == "Lillie's Determination":
         if not p.deck and not p.hand:
@@ -1189,6 +1195,11 @@ def execute_pokemon_ability(game, pid: int, source_key: str, slot, ab: dict) -> 
     if st_name == "Team Rocket's Watchtower" and slot.card_def.get("type") == "Colorless":
         return False, "스타디움 [로켓단의 감시탑] 효과로 무색 포켓몬의 특성이 무효화되어 있습니다!"
 
+    from engine import ability_ext
+    _res = ability_ext.execute_active(game, pid, source_key, slot, ab)
+    if _res is not None:
+        return _res
+
     # --- Dedicated Iconic H/I/J Abilities ---
     if en_name == "Recon Directive":
         if not p.deck:
@@ -1399,6 +1410,8 @@ def execute_pokemon_ability(game, pid: int, source_key: str, slot, ab: dict) -> 
 def trigger_on_bench_ability(game, pid: int, slot) -> None:
     """Handles abilities triggered ONCE when played from hand onto your Bench (e.g., Meowth ex 'Last-Ditch Catch')."""
     p = game.players[pid]
+    from engine import ability_ext
+    ability_ext.trigger(game, pid, slot, "bench")
     for ab in slot.card_def.get("abilities") or []:
         en_name = ab.get("en_name", "")
         en_text = ab.get("en_text", "")
@@ -1446,9 +1459,14 @@ def trigger_on_bench_ability(game, pid: int, slot) -> None:
                 })
 
 
-def trigger_on_evolve_ability(game, pid: int, slot) -> None:
+def trigger_on_evolve_ability(game, pid: int, slot, from_hand: bool = True) -> None:
     """Handles abilities triggered when played from hand to evolve (e.g., Noctowl 'Jewel Seeker')."""
     p = game.players[pid]
+    if not from_hand:
+        return
+    from engine import ability_ext
+    ability_ext.on_evolved_from_hand(game, pid, slot)
+    ability_ext.trigger(game, pid, slot, "evolve")
     for ab in slot.card_def.get("abilities") or []:
         en_name = ab.get("en_name", "")
         en_text = ab.get("en_text", "")
@@ -1478,39 +1496,19 @@ def trigger_on_evolve_ability(game, pid: int, slot) -> None:
 # =============================================================================
 # 3. POKÉMON ATTACK CALCULATION & RESOLUTION
 # =============================================================================
-def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tuple[int, List[str], bool]:
+def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict, choices: Optional[dict] = None):
     """
     Computes dynamic raw damage + executes attack effects.
-    Returns (raw_active_damage, extra_notes, ignore_weakness_resistance).
+    Returns (raw_active_damage, notes, flags) where flags is a dict understood by
+    TCGGame._finish_combat_attack (ignore_weak / ignore_res / ignore_def_effects / weak_mult / nothing / post / extra_prizes).
     """
     p = game.players[pid]
     opp = game.players[1 - pid]
     en_name = atk.get("en_name", "")
     en_text = atk.get("en_text", "")
     low = en_text.lower()
-    base_dmg = atk.get("damage", 0)
     notes: List[str] = []
     ignore_wr = "isn't affected by weakness or resistance" in low
-
-    # --- Night Joker (N's Zoroark ex): Copy attack of Benched N's Pokémon ---
-    if en_name == "Night Joker":
-        n_attacks = []
-        for b in p.bench:
-            if b.card_def.get("owner") == "N":
-                for ba in b.card_def.get("attacks") or []:
-                    if ba.get("en_name") != "Night Joker":
-                        n_attacks.append((b.card_def["name"], ba))
-        if n_attacks:
-            # Pick highest impact attack automatically (e.g. Flamebody Cannon / Virtuous Flame / Powerful Rage)
-            best_owner, best_ba = max(n_attacks, key=lambda x: x[1].get("damage", 0) + (120 if "bench" in x[1].get("en_text", "").lower() else 0))
-            notes.append(f"나이트조커→{best_owner}의 [{best_ba['name']}] 복사!")
-            return resolve_attack_effects(game, pid, attacker, defender, best_ba)
-        return 0, ["복사할 벤치의 N의 포켓몬 없음"], False
-
-    # --- Signature H/I/J Attacks ---
-    if en_name == "Itchy Pollen" or "can't play any item cards from their hand" in low:
-        game.item_lock_until_turn[1 - pid] = game.turn_number + 1
-        notes.append("상대 다음 차례 아이템 사용 불가!")
 
     if en_name == "Phantom Dive":
         # 200 Active + 60 damage counters on opponent's Bench!
@@ -1529,7 +1527,7 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
                 remaining -= need
             if remaining < 60:
                 notes.append(f"벤치에 데미지 카운터 {(60 - remaining) // 10}개 배치")
-        return 200, notes, ignore_wr
+        return 200, notes, {"ignore_weak": ignore_wr, "ignore_res": ignore_wr}
 
     if en_name == "Bellowing Thunder":
         # Discard Basic Energy from among your Pokémon: 70x!
@@ -1549,7 +1547,7 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
             p.discard.append(e)
         cnt = len(to_discard)
         notes.append(f"기본 에너지 {cnt}장 트래쉬 (70×{cnt})")
-        return 70 * cnt, notes, ignore_wr
+        return 70 * cnt, notes, {"ignore_weak": ignore_wr, "ignore_res": ignore_wr}
 
     if en_name == "Inferno X":
         # Mega Charizard X ex: Discard Fire Energy from among your Pokémon, 90x!
@@ -1568,249 +1566,11 @@ def resolve_attack_effects(game, pid: int, attacker, defender, atk: dict) -> Tup
             p.discard.append(e)
         cnt = len(chosen)
         notes.append(f"불꽃 에너지 {cnt}장 트래쉬 (90×{cnt})")
-        return 90 * cnt, notes, ignore_wr
-
-    if en_name == "Explosion Y":
-        # Mega Charizard Y ex: Discard 3 Energy, 280 damage to 1 opponent Pokémon (Active or Bench!)
-        disc = attacker.attached_energies[:3]
-        attacker.attached_energies = attacker.attached_energies[3:]
-        p.discard.extend(disc)
-        # Prefer sniping highest-prize bench ex (non-Tera) if Active won't give 2+ prizes, else Active!
-        snipe_bench = [
-            b for b in opp.bench
-            if b.card_def.get("is_ex") and not b.card_def.get("is_tera") and b.current_hp(game, 1 - pid) <= 280
-        ]
-        if snipe_bench and not defender.card_def.get("is_ex"):
-            target_b = snipe_bench[0]
-            target_b.damage += 280
-            notes.append(f"벤치의 [{target_b.card_def['name']}]에게 280 저격!")
-            return 0, notes, True
-        notes.append("에너지 3개 트래쉬")
-        return 280, notes, ignore_wr
-
-    if en_name == "Unified Beatdown":
-        dmg = 30 * len(p.bench)
-        notes.append(f"내 벤치 {len(p.bench)}마리 × 30")
-        return dmg, notes, ignore_wr
-
-    if en_name == "Crown Opal":
-        attacker.prevent_basic_noncolorless_next_turn = True
-        notes.append("다음 상대 턴 기본(무색 제외) 포켓몬 데미지 무효")
-        return 180, notes, ignore_wr
-
-    if en_name == "Myriad Leaf Shower":
-        c_self = sum(len(game.effective_energy_provides(attacker, e)) for e in attacker.attached_energies)
-        c_opp = sum(len(game.effective_energy_provides(defender, e)) for e in defender.attached_energies)
-        bonus = 30 * (c_self + c_opp)
-        notes.append(f"양측 에너지 {c_self + c_opp}개 × 30 추가")
-        return 30 + bonus, notes, ignore_wr
-
-    if en_name == "Aura Jab":
-        # Attach up to 3 Basic Fighting Energy from discard to Bench
-        f_cards = [c for c in p.discard if c["card_id"] == "energy-fighting"][:3]
-        if f_cards and p.bench:
-            uids = {c["uid"] for c in f_cards}
-            p.discard = [c for c in p.discard if c["uid"] not in uids]
-            for idx_fc, fc in enumerate(f_cards):
-                p.bench[idx_fc % len(p.bench)].attached_energies.append(fc)
-            notes.append(f"트래쉬 격투 에너지 {len(f_cards)}장 벤치 가속")
-        return 130, notes, ignore_wr
-
-    if en_name == "Flamebody Cannon":
-        disc = attacker.attached_energies[:]
-        attacker.attached_energies = []
-        p.discard.extend(disc)
-        if opp.bench:
-            btarget = opp.bench[0]
-            if not btarget.card_def.get("is_tera"):
-                btarget.damage += 90
-                notes.append(f"벤치 [{btarget.card_def['name']}]에게도 90 데미지!")
-            else:
-                notes.append(f"벤치 [{btarget.card_def['name']}] 테라스탈로 벤치 데미지 방어!")
-        return 90, notes, ignore_wr
-
-    if en_name == "Powerful Rage":
-        dmg = 20 * (attacker.damage // 10)
-        notes.append(f"데미지 카운터 {attacker.damage // 10}개 × 20")
-        return dmg, notes, ignore_wr
+        return 90 * cnt, notes, {"ignore_weak": ignore_wr, "ignore_res": ignore_wr}
 
     # =========================================================================
-    # Universal Attack Clause Interpreter for ALL 2,722 H/I/J Pokémon!
+    # Compositional attack-text engine for every other H/I/J attack
     # =========================================================================
-    dmg = base_dmg
-
-    # 1. Coin flip failure check
-    if "if tails, this attack does nothing" in low:
-        if not game._flip_coin():
-            return 0, ["동전 뒷면 (기술 실패)"], ignore_wr
-        notes.append("동전 앞면!")
-
-    # 2. Multi-coin flip: "Flip N coins. This attack does X damage for each heads."
-    m_mc = re.search(r"flip (\d+) coins\. this attack does (\d+) (?:more )?damage for each heads", low)
-    if m_mc:
-        n_coins = int(m_mc.group(1))
-        per_h = int(m_mc.group(2))
-        heads = sum(1 for _ in range(n_coins) if game._flip_coin())
-        if "more damage" in m_mc.group(0):
-            dmg += heads * per_h
-        else:
-            dmg = heads * per_h
-        notes.append(f"동전 {n_coins}회 중 앞면 {heads}회!")
-
-    elif "until you get tails" in low:
-        m_ut = re.search(r"does (\d+) (?:more )?damage for each heads", low)
-        per_h = int(m_ut.group(1)) if m_ut else base_dmg
-        heads = 0
-        while heads < 12 and game._flip_coin():
-            heads += 1
-        if "more damage" in low:
-            dmg += heads * per_h
-        else:
-            dmg = heads * per_h
-        notes.append(f"연속 앞면 {heads}회!")
-
-    else:
-        m_cf = re.search(r"flip a coin\. if heads, this attack does (\d+) more damage", low)
-        if m_cf:
-            if game._flip_coin():
-                dmg += int(m_cf.group(1))
-                notes.append("동전 앞면 추가 데미지!")
-            else:
-                notes.append("동전 뒷면")
-
-    # 3. Scaling bonuses
-    m_sc_dc = re.search(r"(\d+) (?:more )?damage for each damage counter on this pokémon", low)
-    if m_sc_dc:
-        per = int(m_sc_dc.group(1))
-        val = per * (attacker.damage // 10)
-        dmg = (dmg + val) if "more damage" in m_sc_dc.group(0) else val
-
-    m_opp_dc = re.search(r"(\d+) (?:more )?damage for each damage counter on your opponent's active", low)
-    if m_opp_dc:
-        per = int(m_opp_dc.group(1))
-        val = per * (defender.damage // 10)
-        dmg = (dmg + val) if "more damage" in m_opp_dc.group(0) else val
-
-    m_opp_ex = re.search(r"if your opponent's active pokémon is a pokémon ex, this attack does (\d+) more damage", low)
-    if m_opp_ex and defender.card_def.get("is_ex"):
-        dmg += int(m_opp_ex.group(1))
-        notes.append("대 포켓몬 ex 보너스!")
-
-    m_opp_evo = re.search(r"if your opponent's active pokémon is an evolution pokémon, this attack does (\d+) more damage", low)
-    if m_opp_evo and defender.card_def.get("stage") != "basic":
-        dmg += int(m_opp_evo.group(1))
-        notes.append("대 진화 포켓몬 보너스!")
-
-    m_bench_cnt = re.search(r"(\d+) (?:more )?damage for each of your benched pokémon", low)
-    if m_bench_cnt:
-        per = int(m_bench_cnt.group(1))
-        val = per * len(p.bench)
-        dmg = (dmg + val) if "more damage" in m_bench_cnt.group(0) else val
-
-    # Energy scaling (respects Wild Growth / double-providing energies!)
-    m_en_self = re.search(
-        r"(\d+) (?:more )?damage for each (grass|fire|water|lightning|psychic|fighting|darkness|metal)?\s*energy attached to this pokémon",
-        low,
-    )
-    if m_en_self:
-        per = int(m_en_self.group(1))
-        req_type = m_en_self.group(2).capitalize() if m_en_self.group(2) else None
-        cnt = 0
-        for e in attacker.attached_energies:
-            provs = game.effective_energy_provides(attacker, e)
-            if req_type:
-                cnt += sum(1 for pr in provs if pr == req_type or pr == "Any")
-            else:
-                cnt += len(provs)
-        val = per * cnt
-        dmg = (dmg + val) if "more damage" in m_en_self.group(0) else val
-        if cnt > 0:
-            notes.append(f"에너지 {cnt}개 × {per}")
-
-    # 4. Energy discard costs in attack text
-    if "discard all energy from this pokémon" in low:
-        p.discard.extend(attacker.attached_energies)
-        attacker.attached_energies = []
-        notes.append("에너지 전체 트래쉬")
-    else:
-        m_de = re.search(r"discard (\d+) [a-z ]*energy from this pokémon", low)
-        if m_de:
-            cnt = int(m_de.group(1))
-            disc = attacker.attached_energies[:cnt]
-            attacker.attached_energies = attacker.attached_energies[cnt:]
-            p.discard.extend(disc)
-            notes.append(f"에너지 {len(disc)}개 트래쉬")
-
-    # 5. Self-recoil & Self-heal & Draw
-    m_rec = re.search(r"also does (\d+) damage to itself", low)
-    if m_rec:
-        rec = int(m_rec.group(1))
-        attacker.damage += rec
-        notes.append(f"반동 {rec}")
-
-    m_heal = re.search(r"heal (\d+) damage from this pokémon", low)
-    if m_heal:
-        amt = int(m_heal.group(1))
-        attacker.damage = max(0, attacker.damage - amt)
-        notes.append(f"HP {amt} 회복")
-
-    m_draw = re.search(r"draw (\d+) cards?", low)
-    if m_draw:
-        drawn = game._draw_cards(pid, int(m_draw.group(1)))
-        notes.append(f"{drawn}장 드로우")
-
-    # 6. Bench snipe / spread (respecting Tera Bench Damage Immunity!)
-    m_bench_each = re.search(r"does (\d+) damage to each of your opponent's benched", low)
-    if m_bench_each and opp.bench:
-        bdmg = int(m_bench_each.group(1))
-        hit_cnt = 0
-        for b in opp.bench:
-            if not b.card_def.get("is_tera"):
-                b.damage += bdmg
-                hit_cnt += 1
-        notes.append(f"상대 벤치 {hit_cnt}마리에 {bdmg} 데미지")
-    else:
-        m_bench_one = re.search(r"does (\d+) damage to 1 of your opponent's benched", low)
-        if m_bench_one and opp.bench:
-            bdmg = int(m_bench_one.group(1))
-            non_tera = [b for b in opp.bench if not b.card_def.get("is_tera")]
-            if non_tera:
-                target_b = min(non_tera, key=lambda s: s.current_hp(game, 1 - pid))
-                target_b.damage += bdmg
-                notes.append(f"상대 벤치 [{target_b.card_def['name']}]에게 {bdmg} 데미지")
-            else:
-                notes.append("테라스탈 효과로 벤치 데미지 방어됨")
-
-    # 7. Special Conditions (Poisoned, Burned, Asleep, Paralyzed, Confused)
-    if not game.has_mist_energy(defender):
-        for cond_en, cond_key in (
-            ("poisoned", "poisoned"),
-            ("burned", "burned"),
-            ("asleep", "asleep"),
-            ("paralyzed", "paralyzed"),
-            ("confused", "confused"),
-        ):
-            if f"is now {cond_en}" in low:
-                if "if heads" in low and cond_en in low.split("if heads")[-1]:
-                    if game._flip_coin():
-                        if defender.try_apply_status(game, 1 - pid, cond_key):
-                            notes.append(f"앞면! {cond_key} 부여")
-                else:
-                    if defender.try_apply_status(game, 1 - pid, cond_key):
-                        notes.append(f"상태이상 부여")
-
-    # 8. Next-turn attack restrictions & damage reduction
-    if "during your next turn, this pokémon can't attack" in low:
-        attacker.cant_attack_turn = game.turn_number + 2
-        notes.append("다음 내 차례 공격 불가")
-    elif f"can't use {en_name.lower()}" in low:
-        attacker.blocked_attack_name = en_name
-        attacker.blocked_attack_turn = game.turn_number + 2
-        notes.append(f"다음 차례 [{atk['name']}] 연속 사용 불가")
-
-    m_red = re.search(r"during your opponent's next turn, this pokémon takes (\d+) less damage", low)
-    if m_red:
-        attacker.damage_reduction_next_turn = int(m_red.group(1))
-        notes.append(f"다음 상대 턴 받는 데미지 -{m_red.group(1)}")
-
-    return dmg, notes, ignore_wr
+    from engine import attack_engine
+    dmg, notes2, flags = attack_engine.execute(game, pid, attacker, defender, atk, choices)
+    return dmg, notes + notes2, flags

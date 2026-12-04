@@ -25,6 +25,7 @@ from engine.effect_interpreter import (
     trigger_on_bench_ability,
     trigger_on_evolve_ability,
 )
+from engine import effect_hooks as H
 
 STATUS_NAMES_KO = {
     "poisoned": "독",
@@ -54,6 +55,15 @@ class PokemonSlot:
         self.blocked_attack_turn: int = -1
         self.damage_reduction_next_turn: int = 0
         self.prevent_basic_noncolorless_next_turn: bool = False
+
+        # Generic timed effects & history (see engine/effect_hooks.py)
+        self.effects: List[dict] = []
+        self.healed_turn: int = -99
+        self.last_attack_turn: int = -99
+        self.last_attack_name: Optional[str] = None
+        self.torrential_heart_turn: int = -99
+        self.moved_to_active_turn: int = -99
+        self.damaged_by_attack_turn: int = -99
 
     @property
     def card_def(self) -> dict:
@@ -106,6 +116,8 @@ class PokemonSlot:
             hp -= 30
         elif st_en == "Lively Stadium" and cdef.get("stage") == "basic":
             hp += 30
+        if not self.is_fossil_body:
+            hp += H.hp_bonus(game, self, owner_pid)
         return max(10, hp)
 
     def current_hp(self, game: "TCGGame", owner_pid: int) -> int:
@@ -140,7 +152,7 @@ class PokemonSlot:
             if pl.active and pl.active.active_tool_def(game) and pl.active.active_tool_def(game)["en_name"] == "Gravity Gemstone":
                 rc += 1
 
-        return max(0, rc)
+        return H.retreat_cost_override(game, self, owner_pid, max(0, rc))
 
     def is_immune_to_status(self, game: "TCGGame") -> bool:
         tdef = self.active_tool_def(game)
@@ -148,10 +160,16 @@ class PokemonSlot:
             return True
         if game.active_stadium_en_name() == "Festival Grounds" and self.attached_energies:
             return True
+        if "Bubbly Water Energy" in H.energy_names(self) and H.is_type(game, self, "Water"):
+            return True
+        if H.has_ability(game, self, "Insulation") or H.has_ability(game, self, "Pure Heart"):
+            return True
         return False
 
     def try_apply_status(self, game: "TCGGame", owner_pid: int, status: str) -> bool:
         if self.is_immune_to_status(game):
+            return False
+        if status == "asleep" and H.has_ability(game, self, "Insomnia"):
             return False
         if status in ("asleep", "paralyzed", "confused"):
             self.statuses = [s for s in self.statuses if s not in ("asleep", "paralyzed", "confused")]
@@ -164,6 +182,8 @@ class PokemonSlot:
 
     def clear_combat_effects(self) -> None:
         self.clear_statuses()
+        # Effects of attacks end when the Pokémon leaves the Active Spot / evolves
+        self.effects = [e for e in self.effects if e.get("persist")]
         self.cant_attack_turn = -1
         self.blocked_attack_name = None
         self.blocked_attack_turn = -1
@@ -201,6 +221,21 @@ class PokemonSlot:
                 "en_text": tdef.get("en_text", ""),
                 "is_tm_attack": True,
             })
+        seen = {a.get("en_name") for a in atks}
+        owner = H.owner_pid(game, self)
+        if owner is not None and len(self.stack) >= 2 and any(
+                H.has_ability(game, s, "Memory Dive") for s in H.all_slots(game.players[owner])):
+            for prev in self.stack[:-1]:
+                for a in CARDS[prev["card_id"]].get("attacks") or []:
+                    if a.get("en_name") not in seen:
+                        seen.add(a.get("en_name"))
+                        atks.append(dict(a, memory=True))
+        if owner is not None and game.players[owner].active is self and H.has_ability(game, self, "Memory Helix"):
+            for b in game.players[owner].bench:
+                for a in b.card_def.get("attacks") or []:
+                    if a.get("en_name") not in seen:
+                        seen.add(a.get("en_name"))
+                        atks.append(dict(a, borrowed_from=b.card_def["name"]))
         return atks
 
     def to_dict(self, game: "TCGGame", owner_pid: int) -> dict:
@@ -242,6 +277,8 @@ class PokemonSlot:
             "blocked_attack": self.blocked_attack_name if self.blocked_attack_turn == game.turn_number else None,
             "stack_count": len(self.stack),
             "usable_attacks": self.get_usable_attacks(game),
+            "effects": [e["kind"] for e in H.slot_effects(game, self, "prevent") + H.slot_effects(game, self, "cant_attack")
+                        + H.slot_effects(game, self, "cant_retreat") + H.slot_effects(game, self, "take_less")],
         }
 
 
@@ -322,6 +359,15 @@ class TCGGame:
         # Cross-turn state
         self.ko_suffered_on_turn: Dict[int, int] = {0: -99, 1: -99}
         self.fezandipiti_used_turn: int = -1
+        self.player_effects: Dict[int, List[dict]] = {0: [], 1: []}
+        self.current_attack: Optional[dict] = None
+        self.anthea_active: bool = False
+        self.attack_history: Dict[int, Dict[int, str]] = {0: {}, 1: {}}
+        self.ko_cards_last_turn: Dict[int, List[str]] = {0: [], 1: []}
+        self.prizes_taken_on_turn: Dict[int, Dict[int, int]] = {0: {}, 1: {}}
+        self.played_this_turn: Dict[int, List[str]] = {0: [], 1: []}
+        self.last_damage_taken: Dict[int, int] = {}
+        self.backtrack_used_turn: int = -1
 
         # Interactive prompt queue
         self.pending_prompts: List[dict] = []
@@ -418,6 +464,185 @@ class TCGGame:
                 return pid
         return None
 
+    # -------------------------------------------------------------------------
+    # Generic helpers used by the effect engines (attack_engine / effect_hooks)
+    # -------------------------------------------------------------------------
+    def new_slot(self, card_inst: dict) -> PokemonSlot:
+        return PokemonSlot(card_inst, entered_turn=self.turn_number)
+
+    def slot_targets(self, pid: int, slots: List[PokemonSlot]) -> List[dict]:
+        p = self.players[pid]
+        res = []
+        for sl in slots:
+            key = H.slot_key(p, sl)
+            if key is None:
+                continue
+            res.append({"target": key, "name": sl.card_def["name"], "card_id": sl.card_id,
+                        "damage": sl.damage, "max_hp": sl.effective_max_hp(self, pid)})
+        return res
+
+    def on_active_changed(self, pid: int, old: Optional[PokemonSlot], new: Optional[PokemonSlot]) -> None:
+        """Called whenever a Pokémon moves from the Bench to the Active Spot (switch, retreat, gust)."""
+        if new is not None:
+            new.moved_to_active_turn = self.turn_number
+        try:
+            from engine.ability_ext import on_switched_in
+            on_switched_in(self, pid, old, new)
+        except ImportError:
+            pass
+
+    def switch_active_with_bench(self, pid: int, bench_idx: int) -> Optional[PokemonSlot]:
+        p = self.players[pid]
+        if not (0 <= bench_idx < len(p.bench)):
+            return None
+        old = p.active
+        if old:
+            old.clear_combat_effects()
+        p.active = p.bench[bench_idx]
+        if old:
+            p.bench[bench_idx] = old
+        else:
+            p.bench.pop(bench_idx)
+        self.on_active_changed(pid, old, p.active)
+        return p.active
+
+    def bounce_slot(self, pid: int, sl: PokemonSlot, where: str, keep_attached: bool = True) -> None:
+        """Removes a Pokémon from play: where = hand / deck / discard."""
+        p = self.players[pid]
+        if where == "hand" and self.active_player != pid and any(
+                H.has_ability(self, s, "Mentally Calm") for s in H.all_slots(self.players[1 - pid])):
+            self._log("🌊 [평정심] 효과로 포켓몬을 패로 되돌릴 수 없습니다.", "ability")
+            return
+        if p.active is sl:
+            p.active = None
+        elif sl in p.bench:
+            p.bench.remove(sl)
+        else:
+            return
+        pokemon_cards = list(sl.stack)
+        attached = list(sl.attached_energies) + ([sl.attached_tool] if sl.attached_tool else [])
+        dest = {"hand": p.hand, "deck": p.deck, "discard": p.discard}[where]
+        dest.extend(pokemon_cards)
+        if keep_attached:
+            dest.extend(attached)
+        else:
+            p.discard.extend(attached)
+        if where == "deck":
+            self.rng.shuffle(p.deck)
+        self._log(f"🔁 [{sl.card_def['name']}]이(가) {'패' if where == 'hand' else '덱' if where == 'deck' else '트래쉬'}(으)로 이동했습니다.", "action")
+
+    def discard_stadium(self) -> None:
+        if not self.stadium:
+            return
+        self.players[self.stadium["owner_pid"]].discard.append(self.stadium["card"])
+        self.stadium = None
+        self._enforce_bench_limits()
+
+    def take_prizes_direct(self, pid: int, n: int) -> int:
+        p = self.players[pid]
+        taken = 0
+        for i, c in enumerate(p.prizes):
+            if taken >= n:
+                break
+            if c is not None:
+                p.hand.append(c)
+                p.prizes[i] = None
+                p.prizes_taken += 1
+                taken += 1
+        if taken:
+            d = self.prizes_taken_on_turn[pid]
+            d[self.turn_number] = d.get(self.turn_number, 0) + taken
+            self._log(f"🎴 {p.name} 님이 효과로 프라이즈 카드 {taken}장을 가져갔습니다.", "ko")
+            if self.remaining_prizes_count(pid) == 0:
+                self._end_game(pid, f"{p.name} 님이 프라이즈 카드를 모두 가져가 승리했습니다!")
+        return taken
+
+    def queue_deck_search(self, pid: int, pred, n: int, title: str, to_bench: bool = False) -> int:
+        """Queues n single-card deck searches (each skippable). pred(card_def) -> bool or None for any card."""
+        p = self.players[pid]
+        if n <= 0 or not p.deck:
+            self.rng.shuffle(p.deck)
+            return 0
+        flt = pred if pred is not None else (lambda cd: True)
+        if to_bench:
+            n = min(n, self.max_bench_size(pid) - len(p.bench))
+            base = flt
+            flt = lambda cd, b=base: b(cd) and cd["category"] == "pokemon" and cd.get("stage") == "basic"
+        opts = self._dedup_card_options(p.deck, flt)
+        if not opts or n <= 0:
+            self.rng.shuffle(p.deck)
+            return 0
+        if p.is_ai:
+            # AI resolves immediately: prefer cards it has fewest of in hand
+            got = 0
+            for _ in range(n):
+                pool = [c for c in p.deck if flt(CARDS[c["card_id"]])]
+                if not pool:
+                    break
+                c = pool[0]
+                p.deck = [x for x in p.deck if x["uid"] != c["uid"]]
+                if to_bench and len(p.bench) < self.max_bench_size(pid):
+                    p.bench.append(self.new_slot(c))
+                else:
+                    p.hand.append(c)
+                got += 1
+            self.rng.shuffle(p.deck)
+            self._log(f"🔎 {p.name} 님이 덱에서 카드 {got}장을 가져왔습니다.", "trainer")
+            return got
+        eff = "deck_search_to_bench_basic" if to_bench else "deck_search_filtered"
+        for i in range(n):
+            self.pending_prompts.append({
+                "pid": pid,
+                "type": "choose_card",
+                "effect": eff,
+                "title": title + (f" ({i + 1}/{n})" if n > 1 else ""),
+                "options": opts,
+                "allow_skip": True,
+            })
+        return n
+
+    def queue_bench_search(self, pid: int, pred, n: int, title: str) -> int:
+        return self.queue_deck_search(pid, pred, n, title, to_bench=True)
+
+    def queue_put_on_top(self, pid: int, n: int) -> None:
+        p = self.players[pid]
+        if not p.deck:
+            return
+        if p.is_ai:
+            self.rng.shuffle(p.deck)
+            return
+        self.pending_prompts.append({
+            "pid": pid,
+            "type": "choose_card",
+            "effect": "put_on_top_deck",
+            "remaining": min(2, n),
+            "title": "🔝 덱 위에 놓을 카드 선택",
+            "options": self._dedup_card_options(p.deck),
+            "allow_skip": False,
+        })
+
+    def use_supporter_effect_from_attack(self, pid: int, card_inst: dict, from_deck: bool = False) -> None:
+        """Uses a Supporter's effect as an attack effect (the card itself doesn't move)."""
+        p = self.players[pid]
+        cdef = CARDS[card_inst["card_id"]]
+        saved = self.supporter_played
+        in_discard_before = sum(1 for c in p.discard if c["uid"] == card_inst["uid"])
+        try:
+            execute_trainer_effect(self, pid, card_inst, cdef)
+        finally:
+            self.supporter_played = saved
+        # Undo the bookkeeping move of the card itself
+        seen = 0
+        cleaned = []
+        for c in p.discard:
+            if c["uid"] == card_inst["uid"]:
+                seen += 1
+                if seen > in_discard_before:
+                    continue
+            cleaned.append(c)
+        p.discard = cleaned
+        self._log(f"📜 기술 효과로 [{cdef['name']}]의 효과를 사용했습니다.", "attack")
+
     def effective_energy_provides(self, slot: PokemonSlot, e_inst: dict) -> List[str]:
         edef = CARDS[e_inst["card_id"]]
         en_name = edef["en_name"]
@@ -503,7 +728,7 @@ class TCGGame:
                 else:
                     cost.pop()
 
-        return cost
+        return H.adjust_attack_cost(self, pid, slot, atk, cost)
 
     def can_pay_attack(self, pid: int, slot: PokemonSlot, atk: dict) -> bool:
         cost = self.effective_attack_cost(pid, slot, atk)
@@ -609,7 +834,8 @@ class TCGGame:
             if not card_inst:
                 return False, "패에서 카드를 찾을 수 없습니다."
             cdef = CARDS[card_inst["card_id"]]
-            if cdef["category"] != "pokemon" or cdef.get("stage") != "basic":
+            explosive = any(a.get("en_name") == "Explosiveness" for a in (cdef.get("abilities") or []))
+            if cdef["category"] != "pokemon" or (cdef.get("stage") != "basic" and not explosive):
                 return False, "기본(Basic) 포켓몬만 배틀필드에 배치할 수 있습니다."
             if p.active is not None:
                 p.hand.append(p.active.stack[0])
@@ -698,6 +924,9 @@ class TCGGame:
         self.ex_damage_boost = 0
         self.type_damage_boost = {}
         self.briar_active = False
+        self.anthea_active = False
+        self.played_this_turn[next_pid] = []
+        H.prune_effects(self)
 
         p = self.players[next_pid]
         # Clear incoming defensive buffs that lasted until start of this player's turn
@@ -862,7 +1091,18 @@ class TCGGame:
                 return False, "패에 해당 카드가 없습니다."
             cdef = CARDS[card_inst["card_id"]]
             if cdef["category"] != "pokemon" or cdef.get("stage") != "basic":
-                return False, "기본 포켓몬만 바로 벤치에 내보낼 수 있습니다."
+                from engine.ability_ext import hand_bench_allowed
+                ok_hb = hand_bench_allowed(self, pid, cdef) if cdef["category"] == "pokemon" else None
+                if ok_hb != "ok":
+                    return False, ok_hb or "기본 포켓몬만 바로 벤치에 내보낼 수 있습니다."
+                if getattr(self, "hand_bench_turn", {}).get((pid, cdef["en_name"])) == self.turn_number:
+                    return False, "이 특성은 한 차례에 1번만 사용할 수 있습니다."
+                if not hasattr(self, "hand_bench_turn"):
+                    self.hand_bench_turn = {}
+                self.hand_bench_turn[(pid, cdef["en_name"])] = self.turn_number
+            blk = H.play_blocked_reason(self, pid, cdef)
+            if blk:
+                return False, blk
 
             p.hand = [c for c in p.hand if c["uid"] != uid]
             new_slot = PokemonSlot(card_inst, entered_turn=self.turn_number)
@@ -896,14 +1136,18 @@ class TCGGame:
 
             if cdef["en_name"] == "Team Rocket's Energy" and slot.card_def.get("owner") != "Team Rocket":
                 return False, "로켓단의 에너지는 '로켓단의 포켓몬'에게만 붙일 수 있습니다!"
+            if H.slot_effects(self, slot, "no_energy_attach"):
+                return False, "상대 기술 효과로 이 포켓몬에게는 패에서 에너지를 붙일 수 없습니다."
 
             p.hand = [c for c in p.hand if c["uid"] != uid]
             slot.attached_energies.append(card_inst)
             self.energy_attached = True
 
-            # Festival Grounds cures status when energy attached
-            if self.active_stadium_en_name() == "Festival Grounds":
+            # Festival Grounds / Bubbly Water Energy cure status when energy attached
+            if self.active_stadium_en_name() == "Festival Grounds" or slot.is_immune_to_status(self):
                 slot.clear_statuses()
+            if cdef["en_name"] == "Telepathic Psychic Energy" and H.is_type(self, slot, "Psychic"):
+                self.queue_bench_search(pid, lambda c: c.get("type") == "Psychic", 2, "🔮 텔레파시 초 에너지: 벤치로 내보낼 기본 초 포켓몬")
 
             self._log(f"⚡ {p.name} → [{slot.card_def['name']}]에게 [{cdef['name']}] 부착!", "action", {
                 "type": "energy_attach",
@@ -918,11 +1162,24 @@ class TCGGame:
                 old_active.clear_combat_effects()
                 p.active = p.bench[b_idx]
                 p.bench[b_idx] = old_active
+                self.on_active_changed(pid, old_active, p.active)
                 self._log(f"✈️ [제트 에너지] 효과로 [{p.active.card_def['name']}]이(가) 배틀필드로 이동했습니다!", "action")
             elif cdef["en_name"] == "Enriching Energy":
                 drawn = self._draw_cards(pid, 4)
                 self._log(f"💎 ACE SPEC [풍요 에너지] 효과! 카드를 {drawn}장 뽑았습니다!", "action")
 
+            for eff in H.slot_effects(self, slot, "energy_attach_counters"):
+                slot.damage += int(eff.get("amount", 0))
+                self._log(f"☠️ 상대 기술 효과! [{slot.card_def['name']}]에게 데미지 카운터가 올려졌습니다.", "status")
+            try:
+                from engine.ability_ext import on_energy_attached
+                on_energy_attached(self, pid, slot, card_inst, from_hand=True)
+            except ImportError:
+                pass
+            self._check_and_process_kos()
+            if H.slot_effects(self, slot, "energy_attach_ends_turn") and self.phase == "main":
+                self._log("⛔ 상대 기술 효과로 차례가 끝납니다!", "status")
+                self._finish_turn_or_wait_prompts(pid)
             return True, "에너지 부착 완료"
 
         if atype == "attach_tool":
@@ -939,6 +1196,11 @@ class TCGGame:
                 return False, "대상 포켓몬이 없습니다."
             if slot.attached_tool is not None:
                 return False, f"[{slot.card_def['name']}]에게는 이미 도구가 붙어 있습니다 (포켓몬당 1개)."
+            blk = H.play_blocked_reason(self, pid, cdef)
+            if blk:
+                return False, blk
+            if self.item_lock_until_turn.get(pid, -1) >= self.turn_number:
+                return False, "상대의 기술 효과로 이번 차례에는 패에서 아이템(도구 포함)을 사용할 수 없습니다!"
 
             p.hand = [c for c in p.hand if c["uid"] != uid]
             slot.attached_tool = card_inst
@@ -948,17 +1210,24 @@ class TCGGame:
             return True, "도구 장착 완료"
 
         if atype == "play_stadium":
-            if self.stadium_played:
-                return False, "스타디움은 자신의 차례에 1장만 내놓을 수 있습니다."
             uid = action.get("hand_uid")
             card_inst = next((c for c in p.hand if c["uid"] == uid), None)
             if not card_inst:
                 return False, "패에 해당 스타디움이 없습니다."
             cdef = CARDS[card_inst["card_id"]]
+            from engine import trainer_ext
+            blk = trainer_ext.stadium_play_blocked(self, pid, cdef)
+            if blk:
+                return False, blk
+            if self.stadium_played and cdef.get("en_name") != "Ange Floette":
+                return False, "스타디움은 자신의 차례에 1장만 내놓을 수 있습니다."
             if cdef["category"] != "trainer" or cdef.get("subtype") != "stadium":
                 return False, "스타디움 카드가 아닙니다."
             if self.active_stadium_en_name() == cdef["en_name"]:
                 return False, f"이미 같은 이름의 스타디움 [{cdef['name']}]이(가) 필드에 나와 있습니다!"
+            blk = H.play_blocked_reason(self, pid, cdef)
+            if blk:
+                return False, blk
 
             p.hand = [c for c in p.hand if c["uid"] != uid]
             if self.stadium is not None:
@@ -966,6 +1235,7 @@ class TCGGame:
                 self.players[old_owner].discard.append(self.stadium["card"])
             self.stadium = {"card": card_inst, "owner_pid": pid, "used_turn": {}}
             self.stadium_played = True
+            self.played_this_turn[pid].append(cdef["id"])
             self._log(f"🏟️ {p.name} 님이 스타디움 [{cdef['name']}]을(를) 펼쳤습니다!", "trainer")
 
             self._enforce_bench_limits()
@@ -981,8 +1251,8 @@ class TCGGame:
             return self._execute_stadium_active_effect(pid, st_def)
 
         if atype == "evolve":
-            if self.turn_number <= 2:
-                return False, "양 플레이어의 첫 번째 차례에는 포켓몬을 진화시킬 수 없습니다."
+            if H.player_effects(self, pid, "evolve_lock"):
+                return False, "상대 기술 효과로 이번 차례에는 패에서 진화할 수 없습니다."
             uid = action.get("hand_uid")
             target = action.get("target", "active")
             card_inst = next((c for c in p.hand if c["uid"] == uid), None)
@@ -994,14 +1264,22 @@ class TCGGame:
             slot = self._get_slot(pid, target)
             if slot is None:
                 return False, "대상 포켓몬이 없습니다."
-            if slot.card_def["en_name"] != evo_def.get("evolves_from"):
+            if any(a.get("en_name") == "Hero's Spirit" for a in (evo_def.get("abilities") or [])):
+                return False, "이 포켓몬은 [제로투히어로] 특성으로만 필드에 나올 수 있습니다."
+            if not H.evolves_into(self, slot, evo_def):
                 return False, f"[{evo_def['name']}]은(는) [{evo_def.get('evolves_from_name')}]에서 진화합니다."
-            if slot.entered_turn >= self.turn_number and not self.can_evolve_bypass_turn_limit(slot, evo_def):
+            early = H.evolve_allowed_early(self, pid, slot, evo_def)
+            if self.turn_number <= 2 and not early:
+                return False, "양 플레이어의 첫 번째 차례에는 포켓몬을 진화시킬 수 없습니다."
+            if slot.entered_turn >= self.turn_number and not self.can_evolve_bypass_turn_limit(slot, evo_def) and not early:
                 return False, "이번 차례에 내보냈거나 진화한 포켓몬은 바로 진화시킬 수 없습니다."
 
             old_name = slot.card_def["name"]
             p.hand = [c for c in p.hand if c["uid"] != uid]
+            keep_conf = "confused" in slot.statuses and self.active_stadium_en_name() == "Dizzying Valley"
             slot.evolve(card_inst, self.turn_number)
+            if keep_conf:
+                slot.statuses.append("confused")
             self._log(f"✨ {p.name}의 [{old_name}] → [{evo_def['name']}] 진화!", "evolve", {
                 "type": "evolve",
                 "pid": pid,
@@ -1061,14 +1339,23 @@ class TCGGame:
             if cdef["subtype"] == "item":
                 if self.item_lock_until_turn.get(pid, -1) >= self.turn_number:
                     return False, "상대의 기술 효과로 이번 차례에는 패에서 아이템 카드를 사용할 수 없습니다!"
+            blk = H.play_blocked_reason(self, pid, cdef)
+            if blk:
+                return False, blk
             if cdef["subtype"] == "supporter":
                 if self.turn_number == 1 and not can_play_supporter_first_turn(cdef):
                     return False, "선공 플레이어의 첫 번째 차례에는 이 서포터를 사용할 수 없습니다 (시유 등은 예외)."
                 if self.supporter_played:
                     return False, "서포터는 자신의 차례에 1장만 사용할 수 있습니다."
 
+            if H.player_effects(self, pid, "trainer_flip") and cdef["subtype"] in ("item", "supporter"):
+                if not self._flip_coin():
+                    self._consume_trainer_card(pid, card_inst, cdef)
+                    self._log(f"🪙 동전 뒷면! [{cdef['name']}]은(는) 효과 없이 트래쉬되었습니다.", "trainer")
+                    return True, "동전 뒷면 - 트레이너스 실패"
             ok, msg = execute_trainer_effect(self, pid, card_inst, cdef)
             if ok:
+                self.played_this_turn[pid].append(cdef["id"])
                 self._enforce_bench_limits()
                 self._check_and_process_kos()
             return ok, msg
@@ -1084,6 +1371,9 @@ class TCGGame:
                 return False, "잠듦 또는 마비 상태인 포켓몬은 후퇴할 수 없습니다 (혼란은 후퇴 가능)."
             if not p.bench:
                 return False, "교체할 벤치 포켓몬이 없습니다."
+            blk = H.retreat_blocked_reason(self, pid, p.active)
+            if blk:
+                return False, blk
             bench_idx = int(action.get("bench_index", -1))
             if not (0 <= bench_idx < len(p.bench)):
                 return False, "교체할 벤치 포켓몬을 올바르게 선택하세요."
@@ -1092,6 +1382,10 @@ class TCGGame:
             chosen_uids = self._select_retreat_energies(p.active, rcost)
             if chosen_uids is None:
                 return False, f"후퇴 비용(에너지 {rcost}개)이 부족합니다."
+            from engine.ability_ext import retreat_fails
+            if retreat_fails(self, pid):
+                self.retreated = True
+                return True, "후퇴 실패 (미끈미끈 슬라이딩)"
 
             disc = [e for e in p.active.attached_energies if e["uid"] in chosen_uids]
             p.active.attached_energies = [e for e in p.active.attached_energies if e["uid"] not in chosen_uids]
@@ -1103,6 +1397,7 @@ class TCGGame:
             p.active = new_active
             p.bench[bench_idx] = old_active
             self.retreated = True
+            self.on_active_changed(pid, old_active, new_active)
 
             self._log(f"🏃 {p.name} → [{old_active.card_def['name']}] 후퇴, [{new_active.card_def['name']}] 출전!", "action", {
                 "type": "retreat", "pid": pid
@@ -1110,8 +1405,6 @@ class TCGGame:
             return True, "후퇴 완료"
 
         if atype == "attack":
-            if self.turn_number == 1:
-                return False, "선공 플레이어의 첫 번째 차례에는 기술을 사용할 수 없습니다."
             if p.active is None or opp.active is None:
                 return False, "배틀 포켓몬이 없습니다."
             if "asleep" in p.active.statuses or "paralyzed" in p.active.statuses:
@@ -1124,6 +1417,11 @@ class TCGGame:
             if not (0 <= atk_idx < len(attacks)):
                 return False, "유효하지 않은 기술입니다."
             atk = attacks[atk_idx]
+            if self.turn_number == 1 and not H.can_attack_first_turn(self, pid, p.active, atk):
+                return False, "선공 플레이어의 첫 번째 차례에는 기술을 사용할 수 없습니다."
+            blk = H.attack_blocked_reason(self, pid, p.active, atk)
+            if blk:
+                return False, blk
 
             if p.active.blocked_attack_turn == self.turn_number and p.active.blocked_attack_name == atk.get("en_name"):
                 return False, f"이번 차례에는 [{atk['name']}]을(를) 연속 사용할 수 없습니다."
@@ -1165,6 +1463,10 @@ class TCGGame:
         p = self.players[pid]
         en_name = st_def["en_name"]
         en_text = st_def.get("en_text", "").lower()
+        from engine import trainer_ext
+        res = trainer_ext.use_stadium(self, pid, en_name)
+        if res is not None:
+            return res
 
         if en_name == "Grand Tree":
             # ACE SPEC Stadium: Search deck for Stage 1 to evolve Basic, then Stage 2!
@@ -1199,7 +1501,7 @@ class TCGGame:
             self._log(f"🏟️ [볼 진] 효과! 트래쉬에서 기본 번개 에너지 {len(lights)}장을 패로 가져왔습니다.", "trainer")
             return True, "번개 에너지 회수!"
 
-        if st_en == "Mystery Garden":
+        if en_name == "Mystery Garden":
             hand_e = [c for c in p.hand if CARDS[c["card_id"]]["category"] == "energy"]
             psychic_cnt = sum(
                 1 for s in ([p.active] if p.active else []) + list(p.bench)
@@ -1246,34 +1548,45 @@ class TCGGame:
     # -------------------------------------------------------------------------
     # Combat Resolution (Confusion, Damage Modifiers, Tools, KOs, Checkup)
     # -------------------------------------------------------------------------
-    def _resolve_combat_attack(self, pid: int, atk: dict) -> None:
+    def _resolve_combat_attack(self, pid: int, atk: dict, choices: Optional[dict] = None) -> None:
         p = self.players[pid]
         opp = self.players[1 - pid]
         attacker = p.active
         defender = opp.active
         if not attacker or not defender:
             return
+        choices = choices if choices is not None else {}
 
-        # 1. Confusion Coin Flip Check! (Real Offline Rule: Tails = fail + 30 damage counters on self!)
-        if "confused" in attacker.statuses:
-            if not self._flip_coin():
-                attacker.damage += 30
-                self._log(
-                    f"😵 [{attacker.card_def['name']}] 혼란 판정: 동전 뒷면! 기술이 실패하고 자신에게 데미지 카운터 3개(30)가 올려집니다!",
-                    "status",
-                    {"type": "attack", "attacker_pid": pid, "damage": 0},
-                )
-                self._check_and_process_kos()
-                if self.phase != "game_over":
+        if not choices.get("_confusion_done"):
+            choices["_confusion_done"] = True
+            # 1. Confusion Coin Flip Check! (Real Offline Rule: Tails = fail + 30 damage counters on self!)
+            if "confused" in attacker.statuses:
+                if not self._flip_coin():
+                    attacker.damage += 30
+                    self._log(
+                        f"😵 [{attacker.card_def['name']}] 혼란 판정: 동전 뒷면! 기술이 실패하고 자신에게 데미지 카운터 3개(30)가 올려집니다!",
+                        "status",
+                        {"type": "attack", "attacker_pid": pid, "damage": 0},
+                    )
+                    self._check_and_process_kos()
+                    if self.phase != "game_over":
+                        self._finish_turn_or_wait_prompts(pid)
+                    return
+                else:
+                    self._log(f"🪙 [{attacker.card_def['name']}] 혼란 판정: 동전 앞면! 기술을 정상 발동합니다!", "status")
+            # Lingering "flip a coin when trying to attack" effects (e.g. Sand Attack, Smokescreen)
+            for eff in H.slot_effects(self, attacker, "attack_coin_fail"):
+                coins = int(eff.get("coins", 1))
+                if not all(self._flip_coin() for _ in range(coins)):
+                    self._log(f"🪙 [{attacker.card_def['name']}] 동전 뒷면! 상대 기술 효과로 [{atk['name']}]이(가) 실패했습니다.", "status",
+                              {"type": "attack", "attacker_pid": pid, "damage": 0})
                     self._finish_turn_or_wait_prompts(pid)
-                return
-            else:
-                self._log(f"🪙 [{attacker.card_def['name']}] 혼란 판정: 동전 앞면! 기술을 정상 발동합니다!", "status")
-
-        pre_energies = list(attacker.attached_energies)
+                    return
+            choices["_pre_energies"] = list(attacker.attached_energies)
+        pre_energies = choices.get("_pre_energies", list(attacker.attached_energies))
 
         # Interactive field-energy discard prompt for human players using Bellowing Thunder (극뢰격)
-        if atk.get("en_name") == "Bellowing Thunder" and not p.is_ai:
+        if atk.get("en_name") == "Bellowing Thunder" and not p.is_ai and not choices.get("_bt_done"):
             sources = []
             slot_entries = [("active", p.active, True)] + [
                 (f"bench:{i}", b, False) for i, b in enumerate(p.bench)
@@ -1312,11 +1625,39 @@ class TCGGame:
                     "_atk": atk,
                     "_pre_energies": pre_energies,
                 })
+                choices["_bt_done"] = True
                 return
 
-        # 2. Compute Raw Damage & Execute Attack Effects
-        raw_dmg, notes, ignore_wr = resolve_attack_effects(self, pid, attacker, defender, atk)
-        self._finish_combat_attack(pid, atk, pre_energies, raw_dmg, notes, ignore_wr)
+        # 2. Ask the human player for every choice the attack text needs (targets, optional costs, ...)
+        if not p.is_ai and atk.get("en_name") not in ("Bellowing Thunder", "Inferno X", "Phantom Dive"):
+            from engine import attack_engine as AE
+            pure = {k: v for k, v in choices.items() if not k.startswith("_")}
+            miss = AE.plan_choices(self, pid, attacker, defender, atk, pure)
+            if miss:
+                options = []
+                for o in miss["options"]:
+                    sl = o.get("slot")
+                    if sl is not None:
+                        owner = H.owner_pid(self, sl)
+                        label = f"{sl.card_def['name']} (HP {sl.current_hp(self, owner)}/{sl.effective_max_hp(self, owner)})"
+                        options.append({"value": o["value"], "label": label, "card_id": sl.card_id})
+                    else:
+                        options.append({"value": o["value"], "label": o.get("label", str(o["value"]))})
+                self.pending_prompts.insert(0, {
+                    "pid": pid,
+                    "type": "choose_option",
+                    "effect": "attack_choice",
+                    "title": f"⚔️ {atk['name']}: {miss['title']}",
+                    "options": options,
+                    "_key": miss["key"],
+                    "_atk": atk,
+                    "_choices": choices,
+                })
+                return
+
+        # 3. Compute Raw Damage & Execute Attack Effects
+        raw_dmg, notes, flags = resolve_attack_effects(self, pid, attacker, defender, atk, choices)
+        self._finish_combat_attack(pid, atk, pre_energies, raw_dmg, notes, flags)
 
     def _finish_combat_attack(
         self,
@@ -1325,137 +1666,109 @@ class TCGGame:
         pre_energies: List[dict],
         raw_dmg: int,
         notes: List[str],
-        ignore_wr: bool,
+        flags,
     ) -> None:
+        if isinstance(flags, bool):
+            flags = {"ignore_weak": flags, "ignore_res": flags}
+        flags = flags or {}
         p = self.players[pid]
         opp = self.players[1 - pid]
         attacker = p.active
         defender = opp.active
-        if not attacker or not defender:
+        if not attacker:
+            self._check_and_process_kos()
+            if self.phase != "game_over":
+                self._finish_turn_or_wait_prompts(pid)
             return
+        self.current_attack = {"pid": pid, "attacker": attacker, "extra_prizes": int(flags.get("extra_prizes", 0)), "atk": atk}
 
         # Boomerang Energy check (returns to hand if discarded by an attack!)
         current_uids = {e["uid"] for e in attacker.attached_energies}
         for old_e in pre_energies:
             if old_e["uid"] not in current_uids and CARDS[old_e["card_id"]]["en_name"] == "Boomerang Energy":
+                if any(d["uid"] == old_e["uid"] for d in p.discard):
+                    p.discard = [d for d in p.discard if d["uid"] != old_e["uid"]]
+                    attacker.attached_energies.append(old_e)
+                    notes.append("부메랑 에너지 복귀")
+            if (old_e["uid"] not in current_uids and CARDS[old_e["card_id"]]["en_name"] == "Nitro Fire Energy"
+                    and H.is_type(self, attacker, "Fire") and any(d["uid"] == old_e["uid"] for d in p.discard)):
                 p.discard = [d for d in p.discard if d["uid"] != old_e["uid"]]
                 p.hand.append(old_e)
-                notes.append("부메랑 에너지 패 복귀")
+                notes.append("니트로 불꽃 에너지 패로 복귀")
 
-        # 3. Apply Offensive & Defensive Modifiers if raw_dmg > 0
         final_dmg = 0
         is_weak = False
         is_resist = False
         atk_type = attacker.card_def["type"]
-        def_cdef = defender.card_def
-        atk_tool = attacker.active_tool_def(self)
-        def_tool = defender.active_tool_def(self)
+        atk_name_ko = attacker.card_def["name"]
+        def_name_ko = defender.card_def["name"] if defender else "-"
 
-        # Neutralization Zone (ACE SPEC Stadium): non-rulebox Pokemon prevent all damage from ex!
-        if (
-            self.active_stadium_en_name() == "Neutralization Zone"
-            and attacker.card_def.get("is_ex")
-            and not def_cdef.get("is_ex")
-        ):
-            raw_dmg = 0
-            notes.append("뉴트럴존 데미지 무효!")
+        if defender is not None and raw_dmg > 0 and not flags.get("nothing"):
+            def_cdef = defender.card_def
+            dmg = raw_dmg + H.attacker_bonus(self, pid, attacker, defender, atk, notes) - H.attacker_penalty(self, pid, attacker, defender)
+            dmg = max(0, dmg)
+            atk_types = H.pokemon_types(self, attacker)
 
-        if defender.prevent_basic_noncolorless_next_turn and attacker.card_def.get("stage") == "basic" and atk_type != "Colorless":
-            raw_dmg = 0
-            notes.append("크라운오팔 방어!")
-
-        if raw_dmg > 0:
-            dmg = raw_dmg + self.pluspower_bonus + self.type_damage_boost.get(atk_type, 0)
-            if def_cdef.get("is_ex"):
-                dmg += self.ex_damage_boost
-                if atk_tool and atk_tool["en_name"] == "Maximum Belt":
-                    dmg += 50
-                    notes.append("맥시멈벨트 +50")
-                elif atk_tool and atk_tool["en_name"] == "Brave Bangle" and not attacker.card_def.get("is_ex"):
-                    dmg += 30
-                    notes.append("용맹의 뱅글 +30")
-            if atk_tool:
-                if atk_tool["en_name"] == "Future Booster Energy Capsule" and attacker.card_def.get("is_future"):
-                    dmg += 20
-                elif atk_tool["en_name"] == "Binding Mochi" and "poisoned" in attacker.statuses:
-                    dmg += 40
-                elif atk_tool["en_name"] == "Hop's Choice Band" and attacker.card_def.get("owner") == "Hop":
-                    dmg += 30
-
-            # Weakness & Resistance (on Active!)
-            if not ignore_wr:
-                if def_cdef.get("weakness") == atk_type:
-                    dmg *= 2
+            # Weakness & Resistance
+            if not flags.get("ignore_weak"):
+                weak = H.weakness_of(self, defender, pid)
+                if weak and weak in atk_types:
+                    mult = int(flags.get("weak_mult") or H.weakness_multiplier(self, pid))
+                    dmg *= mult
                     is_weak = True
-                    notes.append("약점 ×2!")
-                if def_cdef.get("resistance") == atk_type:
+                    notes.append(f"약점 ×{mult}!")
+            if not flags.get("ignore_res"):
+                if def_cdef.get("resistance") and def_cdef.get("resistance") in atk_types:
                     dmg = max(0, dmg - 30)
                     is_resist = True
                     notes.append("저항력 -30")
 
-            # Defender damage reductions (Tools, Abilities like Curly Wall, Stadiums like Full Metal Lab)
-            dmg -= defender.damage_reduction_next_turn
-            if self.active_stadium_en_name() == "Full Metal Lab" and def_cdef.get("type") == "Metal":
-                dmg -= 30
-            if def_cdef.get("stage") == "basic" and def_cdef.get("type") == "Colorless":
-                opp_all = [opp.active] + opp.bench
-                if any(
-                    s and any(ab.get("en_name") == "Curly Wall" for ab in (s.card_def.get("abilities") or []))
-                    for s in opp_all
-                ):
-                    dmg -= 60
-                    notes.append("컬리월 -60")
-
-            # Berry Tools (-60 against specific type then discard)
-            berry_map = {
-                "Occa Berry": "Fire",
-                "Passho Berry": "Water",
-                "Babiri Berry": "Metal",
-                "Colbur Berry": "Darkness",
-                "Payapa Berry": "Psychic",
-                "Haban Berry": "Dragon",
-            }
-            if def_tool and def_tool["en_name"] in berry_map and berry_map[def_tool["en_name"]] == atk_type:
-                dmg -= 60
-                notes.append(f"{def_tool['name']} -60")
-                opp.discard.append(defender.attached_tool)
-                defender.attached_tool = None
-
-            final_dmg = max(0, dmg)
-
-            # Survival Brace (ACE SPEC Tool): If at full HP and would be KO'd, leave at 10 HP!
-            was_full_hp = defender.damage == 0
-            defender.damage += final_dmg
-            def_tool_after = defender.active_tool_def(self)
-            if (
-                was_full_hp
-                and defender.current_hp(self, 1 - pid) <= 0
-                and def_tool_after
-                and def_tool_after["en_name"] == "Survival Brace"
-            ):
-                defender.damage = defender.effective_max_hp(self, 1 - pid) - 10
-                opp.discard.append(defender.attached_tool)
-                defender.attached_tool = None
-                notes.append("서바이벌깁스 발동(HP 10 생존)!")
-
-            # On-Hit Defender Tool & Energy Reactions (Lucky Helmet, Punk Helmet, Deluxe Bomb, Spiky Energy)
-            if final_dmg > 0:
-                dt = defender.active_tool_def(self)
-                if dt:
-                    if dt["en_name"] == "Lucky Helmet":
-                        self._draw_cards(1 - pid, 2)
-                        notes.append("행운의 헬멧 2드로우")
-                    elif dt["en_name"] == "Punk Helmet":
-                        attacker.damage += 20
-                        notes.append("펑크헬멧 반격 20")
-                    elif dt["en_name"] == "Deluxe Bomb":
-                        attacker.damage += 120
+            blocked = False
+            if H.has_ability(self, attacker, "Azure Seas"):
+                flags["ignore_def_effects"] = True
+            if not flags.get("ignore_def_effects"):
+                # Neutralization Zone (ACE SPEC Stadium): non-rulebox Pokemon prevent all damage from ex!
+                if (self.active_stadium_en_name() == "Neutralization Zone" and attacker.card_def.get("is_ex")
+                        and not H.is_rulebox(def_cdef)):
+                    blocked = True
+                    notes.append("뉴트럴존 데미지 무효!")
+                elif defender.prevent_basic_noncolorless_next_turn and attacker.card_def.get("stage") == "basic" and atk_type != "Colorless":
+                    blocked = True
+                    notes.append("크라운오팔 방어!")
+                elif H.damage_prevented(self, pid, attacker, defender, dmg, notes):
+                    blocked = True
+                if not blocked:
+                    dmg -= H.defender_reduction(self, pid, attacker, defender, notes)
+                    def_tool = defender.active_tool_def(self)
+                    berry_map = {
+                        "Occa Berry": "Fire", "Passho Berry": "Water", "Babiri Berry": "Metal",
+                        "Colbur Berry": "Darkness", "Payapa Berry": "Psychic", "Haban Berry": "Dragon",
+                    }
+                    if def_tool and def_tool["en_name"] in berry_map and berry_map[def_tool["en_name"]] in atk_types:
+                        dmg -= 60
+                        notes.append(f"{def_tool['name']} -60")
                         opp.discard.append(defender.attached_tool)
                         defender.attached_tool = None
-                        notes.append("디럭스봄 반격 120!")
-                for de in defender.attached_energies:
-                    if CARDS[de["card_id"]]["en_name"] == "Spiky Energy":
-                        attacker.damage += 20
+
+            final_dmg = 0 if blocked else max(0, dmg)
+            was_full_hp = defender.damage == 0
+            defender.damage += final_dmg
+            if final_dmg > 0:
+                H.apply_survival(self, defender, 1 - pid, was_full_hp, notes)
+                defender.damaged_by_attack_turn = self.turn_number
+                self.last_damage_taken[id(defender)] = final_dmg
+                H.on_active_damaged(self, pid, attacker, defender, final_dmg, notes)
+
+        # Post-damage effects of the attack ("heal the same amount", "switch this Pokémon", ...)
+        for fn in flags.get("post", []) or []:
+            try:
+                fn(final_dmg)
+            except Exception as ex:  # pragma: no cover - defensive
+                self._log(f"⚠️ 기술 후속 효과 처리 오류: {ex}", "system")
+
+        attacker.last_attack_turn = self.turn_number
+        attacker.last_attack_name = atk.get("en_name")
+        self.attack_history[pid][self.turn_number] = atk.get("en_name")
 
         # Discard Technical Machine if used
         if atk.get("is_tm_attack") and attacker.attached_tool:
@@ -1465,7 +1778,7 @@ class TCGGame:
         note_str = f" ({', '.join(notes)})" if notes else ""
         if final_dmg > 0:
             self._log(
-                f"⚔️ {p.name}의 [{attacker.card_def['name']}] → [{atk['name']}]! [{defender.card_def['name']}]에게 {final_dmg} 데미지!{note_str}",
+                f"⚔️ {p.name}의 [{atk_name_ko}] → [{atk['name']}]! [{def_name_ko}]에게 {final_dmg} 데미지!{note_str}",
                 "attack",
                 {
                     "type": "attack",
@@ -1479,14 +1792,42 @@ class TCGGame:
             )
         else:
             self._log(
-                f"✨ {p.name}의 [{attacker.card_def['name']}] → [{atk['name']}]!{note_str}",
+                f"✨ {p.name}의 [{atk_name_ko}] → [{atk['name']}]!{note_str}",
                 "attack",
                 {"type": "attack", "attacker_pid": pid, "attack_name": atk["name"], "damage": 0},
             )
 
         self._check_and_process_kos(by_tera_attack=(attacker.card_def.get("is_tera", False)))
+        self.current_attack = None
         if self.phase != "game_over":
+            if self._offer_festival_second_attack(pid, attacker):
+                return
             self._finish_turn_or_wait_prompts(pid)
+
+    def _offer_festival_second_attack(self, pid: int, attacker) -> bool:
+        """Festival Lead: with Festival Grounds in play the Pokémon may attack twice."""
+        p, opp = self.players[pid], self.players[1 - pid]
+        if (self.active_stadium_en_name() != "Festival Grounds" or p.active is not attacker or opp.active is None
+                or not H.has_ability(self, attacker, "Festival Lead") or getattr(self, "festival_turn", -1) == self.turn_number
+                or attacker.statuses and any(st in attacker.statuses for st in ("asleep", "paralyzed"))):
+            return False
+        atks = [a for a in attacker.get_usable_attacks(self) if self.can_pay_attack(pid, attacker, a)
+                and not H.attack_blocked_reason(self, pid, attacker, a)]
+        if not atks:
+            return False
+        self.festival_turn = self.turn_number
+        opts = [{"value": str(i), "label": f"⚔️ {a['name']}"} for i, a in enumerate(atks)] + [{"value": "end", "label": "차례 종료"}]
+
+        def cb(v):
+            if v != "end" and v is not None and p.active is attacker and opp.active is not None:
+                self._resolve_combat_attack(pid, atks[int(v)])
+            else:
+                self._finish_turn_or_wait_prompts(pid)
+
+        self.pending_prompts.append({"pid": pid, "type": "choose_option", "effect": "callback",
+                                     "title": "🎪 축제의 리드: 한 번 더 기술을 사용할까요?", "options": opts,
+                                     "ai_value": "0", "_callback": cb})
+        return True
 
     def _finish_turn_or_wait_prompts(self, ended_pid: int) -> None:
         if self.pending_prompts:
@@ -1509,8 +1850,7 @@ class TCGGame:
                 if b.current_hp(self, victim_pid) <= 0:
                     pval = self._compute_ko_prize_value(victim_pid, b, is_active=False, by_tera_attack=False)
                     total_prizes_to_take += pval
-                    victim.discard.extend(b.all_cards_for_discard())
-                    self.ko_suffered_on_turn[victim_pid] = self.turn_number
+                    self._move_ko_cards(victim_pid, b, False)
                     self._log(f"💥 {victim.name}의 벤치 [{b.card_def['name']}] 기절(KO)! (프라이즈 {pval}장)", "ko")
                 else:
                     surviving_bench.append(b)
@@ -1530,9 +1870,8 @@ class TCGGame:
                     ko_slot.attached_energies = [e for e in ko_slot.attached_energies if e["uid"] not in b_uids]
                     victim.bench[0].attached_energies.extend(basic_es)
 
-                victim.discard.extend(ko_slot.all_cards_for_discard())
                 victim.active = None
-                self.ko_suffered_on_turn[victim_pid] = self.turn_number
+                self._move_ko_cards(victim_pid, ko_slot, True)
                 self._log(
                     f"💥 {victim.name}의 배틀 포켓몬 [{ko_slot.card_def['name']}] 기절(KO)! (프라이즈 {pval}장)",
                     "ko",
@@ -1548,6 +1887,8 @@ class TCGGame:
                     killer.prizes[idx] = None
                     killer.hand.append(pcard)
                     killer.prizes_taken += 1
+                d_taken = self.prizes_taken_on_turn[killer_pid]
+                d_taken[self.turn_number] = d_taken.get(self.turn_number, 0) + len(taken_indices)
                 slot_labels = ", ".join(f"#{i + 1}" for i in taken_indices)
                 self._log(
                     f"🎴 {killer.name} 님이 프라이즈 카드({slot_labels}) {len(taken_indices)}장을 순서대로 획득했습니다! (남은 프라이즈: {self.remaining_prizes_count(killer_pid)}장)",
@@ -1591,6 +1932,22 @@ class TCGGame:
                     "targets": targets,
                 })
 
+    def _move_ko_cards(self, victim_pid: int, slot: PokemonSlot, is_active: bool) -> None:
+        victim = self.players[victim_pid]
+        to_hand = H.on_knocked_out(self, victim_pid, slot, is_active)
+        hand_uids = {c["uid"] for c in to_hand}
+        for c in slot.all_cards_for_discard():
+            (victim.hand if c["uid"] in hand_uids else victim.discard).append(c)
+        if self.ko_suffered_on_turn[victim_pid] != self.turn_number:
+            self.ko_cards_last_turn[victim_pid] = []
+        self.ko_cards_last_turn[victim_pid].append(slot.card_id)
+        self.ko_suffered_on_turn[victim_pid] = self.turn_number
+        try:
+            from engine.ability_ext import on_pokemon_ko
+            on_pokemon_ko(self, victim_pid, slot, is_active)
+        except ImportError:
+            pass
+
     def _compute_ko_prize_value(self, victim_pid: int, slot: PokemonSlot, is_active: bool, by_tera_attack: bool) -> int:
         victim = self.players[victim_pid]
         val = int(slot.card_def.get("prize_value", 1))
@@ -1610,13 +1967,18 @@ class TCGGame:
             val = max(0, val - 1)
             self._log("🌈 ACE SPEC [레거시 에너지] 효과 발동! 상대가 가져가는 프라이즈가 1장 줄어듭니다!", "ability")
 
-        return val
+        return H.ko_prize_value(self, victim_pid, slot, is_active, val)
 
     def _end_of_turn_sequence(self, ended_pid: int) -> None:
         if self.phase == "game_over":
             return
 
         ended_p = self.players[ended_pid]
+
+        if H.player_effects(self, ended_pid, "amarys") and len(ended_p.hand) >= 5:
+            ended_p.discard.extend(ended_p.hand)
+            ended_p.hand = []
+            self._log(f"🎤 [네리네] 패가 5장 이상이므로 패를 모두 트래쉬합니다.", "trainer")
 
         # 1. End-of-turn Special Energy / TM discards (Ignition Energy, TM) & Powerglass trigger
         for sl in ([ended_p.active] if ended_p.active else []) + ended_p.bench:
@@ -1638,6 +2000,24 @@ class TCGGame:
                     ended_p.active.attached_energies.append(basic_e)
                     self._log(f"⏳ [힘의 모래시계] 효과로 [{ended_p.active.card_def['name']}]에게 기본 에너지를 붙였습니다.", "trainer")
 
+        # 1b. "At the end of your opponent's next turn" effects of attacks
+        for pid_e in (0, 1):
+            pl = self.players[pid_e]
+            for sl in H.all_slots(pl):
+                for eff in H.slot_effects(self, sl, "eot_counters"):
+                    sl.damage += int(eff.get("amount", 0))
+                    self._log(f"⏳ 기술 효과! [{sl.card_def['name']}]에게 데미지 카운터가 올려집니다.", "status")
+                if H.slot_effects(self, sl, "eot_ko"):
+                    sl.damage = max(sl.damage, sl.effective_max_hp(self, pid_e) + 9999)
+                    self._log(f"⏳ 기술 효과! [{sl.card_def['name']}]이(가) 기절합니다.", "status")
+                elif H.slot_effects(self, sl, "eot_discard"):
+                    self.bounce_slot(pid_e, sl, "discard", keep_attached=True)
+        try:
+            from engine.ability_ext import on_end_of_turn
+            on_end_of_turn(self, ended_pid)
+        except ImportError:
+            pass
+
         # 2. Cure Paralysis on ended_pid's Active
         if ended_p.active and "paralyzed" in ended_p.active.statuses:
             ended_p.active.statuses = [s for s in ended_p.active.statuses if s != "paralyzed"]
@@ -1655,20 +2035,23 @@ class TCGGame:
                 continue
             if "poisoned" in sl.statuses:
                 pdmg = 30 if (st_en == "Perilous Jungle" and sl.card_def.get("type") != "Darkness") else 10
+                pdmg = H.checkup_poison_damage(self, pid, sl, pdmg)
                 sl.damage += pdmg
                 self._log(f"☠️ 포켓몬 체크: [{sl.card_def['name']}] 독 데미지 {pdmg}!", "status")
             if "burned" in sl.statuses and sl.current_hp(self, pid) > 0:
-                sl.damage += 20
+                bdmg = H.checkup_burn_damage(self, pid, sl, 20)
+                sl.damage += bdmg
                 if self._flip_coin():
                     sl.statuses = [s for s in sl.statuses if s != "burned"]
-                    self._log(f"🔥 포켓몬 체크: [{sl.card_def['name']}] 화상 20! (동전 앞면으로 회복)", "status")
+                    self._log(f"🔥 포켓몬 체크: [{sl.card_def['name']}] 화상 {bdmg}! (동전 앞면으로 회복)", "status")
                 else:
-                    self._log(f"🔥 포켓몬 체크: [{sl.card_def['name']}] 화상 20!", "status")
+                    self._log(f"🔥 포켓몬 체크: [{sl.card_def['name']}] 화상 {bdmg}!", "status")
             if "asleep" in sl.statuses and sl.current_hp(self, pid) > 0:
                 if self._flip_coin():
                     sl.statuses = [s for s in sl.statuses if s != "asleep"]
                     self._log(f"💤 포켓몬 체크: [{sl.card_def['name']}] 동전 앞면! 잠에서 깨어났습니다.", "status")
 
+        H.checkup_extras(self)
         self._check_and_process_kos()
         if self.phase == "game_over":
             return
@@ -1732,6 +2115,30 @@ class TCGGame:
             self._begin_opening_hands_and_setup()
             return True, f"{label_ko} 선택 완료"
 
+        if ptype == "choose_option":
+            val = action.get("value")
+            valid = {str(o["value"]) for o in prompt.get("options", [])}
+            if val is None or str(val) not in valid:
+                return False, "목록에서 하나를 선택하세요."
+            val = next(o["value"] for o in prompt["options"] if str(o["value"]) == str(val))
+            self.pending_prompts.pop(0)
+            if eff == "attack_choice":
+                ch = prompt["_choices"]
+                ch[prompt["_key"]] = val
+                self._resolve_combat_attack(pid, prompt["_atk"], ch)
+                return True, "선택 완료"
+            cb = prompt.get("_callback")
+            if callable(cb):
+                cb(val)
+            try:
+                from engine.ability_ext import handle_option_prompt
+                handle_option_prompt(self, pid, prompt, val)
+            except ImportError:
+                pass
+            self._check_and_process_kos()
+            self._resume_if_turn_waiting()
+            return True, "선택 완료"
+
         if ptype == "choose_mulligan_draw":
             cnt = max(0, min(int(action.get("count", 0)), prompt["max_cards"]))
             self.pending_prompts.pop(0)
@@ -1773,6 +2180,7 @@ class TCGGame:
                 return False, "유효하지 않은 벤치 슬롯입니다."
             promoted = p.bench.pop(idx)
             p.active = promoted
+            self.on_active_changed(pid, None, promoted)
             self.pending_prompts.pop(0)
             self._log(f"⚔️ {p.name} → 새로운 배틀 포켓몬 [{promoted.card_def['name']}] 출전!", "action")
             self._resume_if_turn_waiting()
@@ -1798,6 +2206,7 @@ class TCGGame:
                     p.bench[idx] = old_active
                 else:
                     p.bench.pop(idx)
+                self.on_active_changed(pid, old_active, p.active)
                 self._log(f"🔄 {p.name} → [{p.active.card_def['name']}] 배틀필드 교체!", "trainer")
             elif eff == "attach_specific_card":
                 c_inst = prompt["card_inst"]
@@ -1939,6 +2348,7 @@ class TCGGame:
                 opp.bench[idx] = old_opp
             else:
                 opp.bench.pop(idx)
+            self.on_active_changed(1 - pid, old_opp, opp.active)
             self._log(f"🕶️ 상대의 [{opp.active.card_def['name']}]을(를) 배틀필드로 끌어냈습니다!", "trainer")
 
             if eff == "prime_catcher_opp" and p.bench:
@@ -2016,6 +2426,8 @@ class TCGGame:
                             "options": opts,
                             "allow_skip": True,
                         })
+            elif callable(prompt.get("_callback")):
+                prompt["_callback"](disc)
             elif eff == "zoroark_trade_draw2":
                 drawn = self._draw_cards(pid, 2)
                 self._log(f"🦊 [거래] 특성 발동! 1장 트래쉬 후 {drawn}장 뽑았습니다.", "ability")
@@ -2407,10 +2819,8 @@ class TCGGame:
         waiting_for_opponent_prompt = False
         if self.pending_prompts:
             if self.pending_prompts[0]["pid"] == viewer_pid:
-                p_copy = copy.deepcopy(self.pending_prompts[0])
-                p_copy.pop("card_inst", None)
-                p_copy.pop("_atk", None)
-                p_copy.pop("_pre_energies", None)
+                raw_prompt = self.pending_prompts[0]
+                p_copy = copy.deepcopy({k: v for k, v in raw_prompt.items() if not k.startswith("_") and k != "card_inst"})
                 # For deck search prompts, attach remaining deck cards so player can prize-check!
                 if p_copy.get("type") == "choose_card":
                     eff_name = str(p_copy.get("effect", ""))

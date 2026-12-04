@@ -9,6 +9,7 @@ from typing import Optional
 from engine.cards import CARDS, can_rare_candy_evolve
 from engine.effect_interpreter import can_play_supporter_first_turn
 from engine.tcg_engine import PokemonSlot, TCGGame
+from engine import effect_hooks as H
 
 
 def _estimate_attack_score(game: TCGGame, pid: int, slot: PokemonSlot, atk: dict, defender: Optional[PokemonSlot]) -> int:
@@ -33,12 +34,19 @@ def _estimate_attack_score(game: TCGGame, pid: int, slot: PokemonSlot, atk: dict
         dmg = 195
     elif en_name == "Myriad Leaf Shower":
         dmg = 30 + 30 * (len(slot.attached_energies) + (len(defender.attached_energies) if defender else 0))
-    elif en_name == "Night Joker":
-        n_bench = [b for b in me.bench if b.card_def.get("owner") == "N"]
-        dmg = 170 if n_bench else 0
+    elif defender is not None:
+        from engine import attack_engine
+        try:
+            dmg, nothing = attack_engine.estimate(game, pid, slot, defender, atk)
+        except Exception:
+            nothing = False
+        if nothing:
+            dmg = 0
 
-    if dmg > 0 and defender and defender.card_def.get("weakness") == slot.card_def["type"]:
-        dmg *= 2
+    if dmg > 0 and defender:
+        weak = H.weakness_of(game, defender, pid)
+        if weak and weak in H.pokemon_types(game, slot):
+            dmg *= H.weakness_multiplier(game, pid)
 
     score = dmg
     if defender and dmg >= defender.current_hp(game, 1 - pid) and dmg > 0:
@@ -50,12 +58,16 @@ def _best_playable_attack_index(game: TCGGame, pid: int, slot: PokemonSlot, defe
     if slot.cant_attack_turn == game.turn_number:
         return None
     attacks = slot.get_usable_attacks(game)
+    is_active = game.players[pid].active is slot
     best_idx = None
     best_score = -1
     for i, atk in enumerate(attacks):
         if slot.blocked_attack_turn == game.turn_number and slot.blocked_attack_name == atk.get("en_name"):
             continue
         if not game.can_pay_attack(pid, slot, atk):
+            continue
+        if is_active and (H.attack_blocked_reason(game, pid, slot, atk)
+                          or (game.turn_number == 1 and not H.can_attack_first_turn(game, pid, slot, atk))):
             continue
         sc = _estimate_attack_score(game, pid, slot, atk, defender)
         if sc == 0 and "draw" in atk.get("en_text", "").lower():
@@ -67,6 +79,53 @@ def _best_playable_attack_index(game: TCGGame, pid: int, slot: PokemonSlot, defe
 
 
 def choose_ai_action(game: TCGGame, pid: int = 1) -> Optional[dict]:
+    """Picks an action; hand cards whose play would be rejected (locks, special play rules) are hidden and the choice redone."""
+    import copy
+    if game.pending_prompts or game.phase != "main" or game.active_player != pid:
+        return _choose_ai_action_inner(game, pid)
+    p = game.players[pid]
+    original = list(p.hand)
+    hidden = []
+    marked = []
+    try:
+        for _ in range(12):
+            a = _choose_ai_action_inner(game, pid)
+            uid = (a or {}).get("hand_uid")
+            is_ab = bool(a) and a.get("type") == "use_ability"
+            if not a or (not uid and not is_ab) or (not is_ab and a.get("type") not in (
+                    "play_trainer", "play_stadium", "attach_tool", "play_basic_bench", "evolve", "attach_energy")):
+                return a
+            try:
+                g2 = copy.deepcopy(game)
+                ok, _msg = g2.handle_action(pid, a)
+            except Exception:
+                ok = True
+            if ok:
+                return a
+            if is_ab:
+                sl = game._get_slot(pid, a.get("source", "active"))
+                if sl is None:
+                    return a
+                marked.append((sl, sl.ability_used_turn))
+                sl.ability_used_turn = game.turn_number
+                tried = getattr(game, "_ai_ab_tried", None)
+                if tried and tried.get("turn") == game.turn_number:
+                    tried["n"][(sl.uid, int(a.get("ability_index", 0)))] = 99
+                continue
+            card = next((c for c in p.hand if c["uid"] == uid), None)
+            if card is None:
+                return a
+            p.hand.remove(card)
+            hidden.append(card)
+        return {"type": "end_turn"}
+    finally:
+        if hidden:
+            p.hand = original
+        for sl, v in marked:
+            sl.ability_used_turn = v
+
+
+def _choose_ai_action_inner(game: TCGGame, pid: int = 1) -> Optional[dict]:
     if game.phase == "game_over":
         return None
 
@@ -127,6 +186,12 @@ def choose_ai_action(game: TCGGame, pid: int = 1) -> Optional[dict]:
                 return {"type": "prompt_response", "target": targets[0]["target"]}
             targets_sorted = sorted(targets, key=lambda x: x["damage"], reverse=True)
             return {"type": "prompt_response", "target": targets_sorted[0]["target"]}
+
+        if ptype == "choose_option":
+            opts = prompt.get("options") or []
+            if prompt.get("ai_value") is not None:
+                return {"type": "prompt_response", "value": prompt["ai_value"]}
+            return {"type": "prompt_response", "value": opts[0]["value"] if opts else None}
 
         if ptype == "choose_hand_stage2":
             return {"type": "prompt_response", "uid": prompt["options"][0]["uid"]}
@@ -279,6 +344,41 @@ def choose_ai_action(game: TCGGame, pid: int = 1) -> Optional[dict]:
             if ab_en == "Cursed Blast" and game.remaining_prizes_count(1 - pid) >= 2 and len(me.bench) >= 1 and opp.active:
                 if opp.active.current_hp(game, 1 - pid) <= 130 or opp.active.card_def.get("is_ex"):
                     return {"type": "use_ability", "source": tkey, "ability_index": ab_idx}
+
+    # Step D-2: Generic use of dedicated ability handlers (engine/ability_ext.py)
+    try:
+        from engine.ability_ext import ACTIVE as _AB_ACTIVE
+    except ImportError:
+        _AB_ACTIVE = {}
+    risky = {"Overvolt Discharge", "Teleporter", "Run Away Draw", "Flustered Leap", "Distorted Future", "Alluring Light",
+             "Alluring Wings", "Torrential Heart", "Grand Wing", "Look for Prey"}
+    tried = getattr(game, "_ai_ab_tried", None)
+    if tried is None or tried.get("turn") != game.turn_number:
+        tried = game._ai_ab_tried = {"turn": game.turn_number, "n": {}}
+    for tkey, sl in all_own:
+        for ab_idx, ab in enumerate(sl.card_def.get("abilities") or []):
+            ab_en = ab.get("en_name", "")
+            if ab_en not in _AB_ACTIVE or ab_en in risky:
+                continue
+            many = "as often as you like" in (ab.get("en_text") or "").lower()
+            if sl.ability_used_turn == game.turn_number and not many:
+                continue
+            key = (sl.uid, ab_idx)
+            if tried["n"].get(key, 0) >= (4 if many else 1):
+                continue
+            if ab_en == "Torrential Heart" and sl.current_hp(game, pid) <= 60:
+                continue
+            tried["n"][key] = tried["n"].get(key, 0) + 1
+            return {"type": "use_ability", "source": tkey, "ability_index": ab_idx}
+    # Distorted Future / Grand Wing: only when the opponent holds a big hand
+    for tkey, sl in all_own:
+        for ab_idx, ab in enumerate(sl.card_def.get("abilities") or []):
+            if ab.get("en_name") in ("Distorted Future", "Grand Wing") and len(opp.hand) >= 6 and sl.ability_used_turn != game.turn_number:
+                key = (sl.uid, ab_idx)
+                if tried["n"].get(key):
+                    continue
+                tried["n"][key] = 1
+                return {"type": "use_ability", "source": tkey, "ability_index": ab_idx}
 
     # Step E: Attach Pokémon Tools intelligently
     for h in me.hand:
